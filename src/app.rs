@@ -1,0 +1,2146 @@
+//! The Driver Buddy window.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
+    Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+};
+
+use crate::engine::{self, Level, Msg, UpdateRow, VendorHint, Worker, install};
+use crate::mascot::{self, Mood};
+use crate::settings::Settings;
+use crate::updater::{self, Release};
+
+/// How often a running Driver Buddy looks for a new version of itself.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Results from the background thread that checks for and downloads app updates.
+enum UpdateEvent {
+    Checked {
+        result: Result<Option<Release>, String>,
+        manual: bool,
+    },
+    Progress(f32),
+    Applied(Result<PathBuf, String>),
+}
+
+const BG: Color32 = Color32::from_rgb(0xF5, 0xF0, 0xE8);
+const CARD: Color32 = Color32::WHITE;
+const BORDER: Color32 = Color32::from_rgb(0xE6, 0xDC, 0xCF);
+const TEXT: Color32 = Color32::from_rgb(0x3D, 0x32, 0x29);
+const TITLE: Color32 = Color32::from_rgb(0x2B, 0x20, 0x18);
+const MUTED: Color32 = Color32::from_rgb(0x6B, 0x5E, 0x52);
+const FAINT: Color32 = Color32::from_rgb(0xA0, 0x8F, 0x80);
+const ORANGE: Color32 = Color32::from_rgb(0xD9, 0x77, 0x57);
+const SOFT: Color32 = Color32::from_rgb(0xED, 0xE5, 0xDA);
+const RED: Color32 = Color32::from_rgb(0xB4, 0x3C, 0x2E);
+const GREEN: Color32 = Color32::from_rgb(0x3E, 0x7D, 0x4A);
+const AMBER: Color32 = Color32::from_rgb(0xA8, 0x6A, 0x12);
+
+pub struct DriverBuddyApp {
+    worker: Worker,
+    rows: Vec<UpdateRow>,
+    mood: Mood,
+    busy: bool,
+    scanned_once: bool,
+    bubble: String,
+    empty_text: String,
+    step_text: String,
+    percent: Option<f32>,
+    log: Vec<(Level, String)>,
+    last_logged: String,
+    details_open: bool,
+    /// Height of the options/details/buttons section, measured on the previous frame.
+    bottom_height: f32,
+    /// Updates finished and Windows wants a restart: show "Restart now" instead of the scan buttons.
+    restart_offered: bool,
+    confirm_close: bool,
+    allow_close: bool,
+    started: Instant,
+    blink_until: f64,
+    next_blink: f64,
+    hints: Vec<VendorHint>,
+    settings: Settings,
+    // App updates
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    update: Option<Release>,
+    update_dialog: bool,
+    update_progress: Option<f32>,
+    update_error: Option<String>,
+    checking_update: bool,
+    last_update_check: Instant,
+    // Other dialogs
+    setup: Option<Setup>,
+    about_dialog: bool,
+    uninstall_dialog: Option<UninstallStage>,
+    /// Named steps of the running (or last) job, and which one is current.
+    stages: Vec<String>,
+    stage: Option<usize>,
+}
+
+impl DriverBuddyApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
+        updater::cleanup_previous();
+        let settings = Settings::load();
+        let (update_tx, update_rx) = channel();
+        let mut app = Self {
+            worker: Worker::start(cc.egui_ctx.clone()),
+            rows: Vec::new(),
+            mood: Mood::Idle,
+            busy: false,
+            scanned_once: false,
+            bubble: "Hi, I'm Driver Buddy! Press Start scan and I'll check all your drivers."
+                .into(),
+            empty_text: "Nothing scanned yet.".into(),
+            step_text: String::new(),
+            percent: Some(0.0),
+            log: Vec::new(),
+            last_logged: String::new(),
+            details_open: false,
+            bottom_height: 90.0,
+            restart_offered: false,
+            confirm_close: false,
+            allow_close: false,
+            started: Instant::now(),
+            blink_until: 0.0,
+            next_blink: 3.0,
+            hints: Vec::new(),
+            setup: Self::initial_setup(&settings),
+            settings,
+            update_tx,
+            update_rx,
+            update: None,
+            update_dialog: false,
+            update_progress: None,
+            update_error: None,
+            checking_update: false,
+            last_update_check: Instant::now(),
+            about_dialog: false,
+            uninstall_dialog: None,
+            stages: Vec::new(),
+            stage: None,
+        };
+        app.check_for_update(&cc.egui_ctx, false);
+        app
+    }
+
+    // ------------------------------------------------------------- app updates
+
+    fn check_for_update(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        self.last_update_check = Instant::now();
+        if manual {
+            self.bubble = "Let me see if there's a newer version of me...".into();
+        }
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateEvent::Checked {
+                result: updater::check(),
+                manual,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_app_update(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        self.update_error = None;
+        self.update_progress = Some(0.0);
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let progress_ctx = ctx.clone();
+            let result = updater::apply(&release, move |f| {
+                let _ = progress_tx.send(UpdateEvent::Progress(f));
+                progress_ctx.request_repaint();
+            });
+            let _ = tx.send(UpdateEvent::Applied(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn receive_update_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.update_rx.try_recv() {
+            match event {
+                UpdateEvent::Checked { result, manual } => {
+                    self.checking_update = false;
+                    match result {
+                        Ok(Some(release)) => {
+                            // Pop up once per version; after "Later" the title-bar badge stays.
+                            let dismissed = self.settings.dismissed_update.as_deref()
+                                == Some(release.version.as_str());
+                            if manual || !dismissed {
+                                self.update_dialog = true;
+                            }
+                            self.update = Some(release);
+                        }
+                        Ok(None) if manual => {
+                            self.bubble = format!(
+                                "You're on the latest version ({}). Nothing to update here!",
+                                updater::current_version()
+                            );
+                        }
+                        Err(e) if manual => {
+                            self.bubble = format!("I couldn't check for a new version: {e}");
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.add_log(Level::Warn, format!("Update check failed: {e}")),
+                    }
+                }
+                UpdateEvent::Progress(f) => self.update_progress = Some(f),
+                UpdateEvent::Applied(Ok(exe)) => {
+                    // Start the new version and close this one.
+                    let _ = Command::new(exe).arg("--wait").spawn();
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateEvent::Applied(Err(e)) => {
+                    self.update_progress = None;
+                    self.update_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn uninstall_dialog(&mut self, ctx: &egui::Context) {
+        let Some(stage) = self.uninstall_dialog.clone() else {
+            return;
+        };
+        let response = egui::Modal::new(egui::Id::unique("uninstall-dialog"))
+            .frame(dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                uninstall_body(ui, &stage)
+            });
+        let should_close = response.should_close();
+        let action = response.inner.or_else(|| match (&stage, should_close) {
+            (UninstallStage::Done, true) => Some(UninstallAction::Close),
+            (_, true) => Some(UninstallAction::Keep),
+            _ => None,
+        });
+        match action {
+            Some(UninstallAction::Uninstall) => {
+                self.uninstall_dialog = Some(match install::uninstall() {
+                    Ok(()) => UninstallStage::Done,
+                    Err(e) => UninstallStage::Failed(e),
+                });
+            }
+            Some(UninstallAction::Keep) => self.uninstall_dialog = None,
+            Some(UninstallAction::Close) => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {}
+        }
+    }
+
+    fn add_log(&mut self, level: Level, text: String) {
+        // Download progress repeats the same message with new numbers; log it once.
+        let stem = match text.find(" (") {
+            Some(i) if text.ends_with("MB)") => text[..i].to_string(),
+            _ => text.clone(),
+        };
+        if stem == self.last_logged {
+            return;
+        }
+        self.last_logged = stem;
+        let stamp = chrono::Local::now().format("%H:%M:%S");
+        self.log.push((level, format!("[{stamp}] {text}")));
+    }
+
+    fn start_scan(&mut self) {
+        self.scanned_once = true;
+        self.restart_offered = false;
+        self.busy = true;
+        self.mood = Mood::Working;
+        self.rows.clear();
+        self.percent = Some(0.0);
+        self.empty_text = "Scanning...".into();
+        self.bubble =
+            "I'm checking every device and asking NVIDIA and Windows Update what's new...".into();
+        self.add_log(Level::Info, "Scan started.".into());
+        self.worker.scan();
+    }
+
+    fn start_install(&mut self) {
+        let picked: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.selected)
+            .map(|(i, _)| i)
+            .collect();
+        if picked.is_empty() {
+            self.bubble = "Tick at least one driver and I'll get to work.".into();
+            return;
+        }
+        self.busy = true;
+        self.mood = Mood::Working;
+        self.percent = Some(0.0);
+        self.bubble = format!(
+            "On it! Updating {} driver(s). Feel free to grab a coffee.",
+            picked.len()
+        );
+        self.add_log(Level::Info, format!("Updating {} driver(s).", picked.len()));
+        self.worker.install(picked);
+    }
+
+    fn restart_now(&mut self) {
+        self.add_log(
+            Level::Warn,
+            "Restarting Windows to finish the updates.".into(),
+        );
+        self.bubble = "Restarting now. See you in a minute!".into();
+        let _ = Command::new("shutdown")
+            .args([
+                "/r",
+                "/t",
+                "5",
+                "/c",
+                "Driver Buddy: restarting to finish driver updates.",
+            ])
+            .spawn();
+    }
+
+    fn receive(&mut self) {
+        while let Ok(msg) = self.worker.messages.try_recv() {
+            match msg {
+                Msg::Stages(names) => {
+                    self.stages = names;
+                    self.stage = None;
+                }
+                Msg::Progress {
+                    percent,
+                    text,
+                    level,
+                    stage,
+                } => {
+                    self.percent = percent;
+                    if stage.is_some() {
+                        self.stage = stage;
+                    }
+                    self.step_text = text.clone();
+                    self.add_log(level, text);
+                }
+                Msg::Scanned {
+                    devices,
+                    updates,
+                    hints,
+                } => {
+                    self.busy = false;
+                    self.rows = updates;
+                    self.hints = hints;
+                    if self.rows.is_empty() {
+                        self.mood = Mood::Happy;
+                        self.empty_text = "Nothing to update.".into();
+                        self.bubble =
+                            format!("All {devices} devices are up to date. Nothing for you to do!");
+                    } else {
+                        self.mood = Mood::Idle;
+                        self.bubble = format!(
+                            "I checked {devices} devices and found {} update(s). Press Update all and I'll take care of it.",
+                            self.rows.len()
+                        );
+                    }
+                }
+                Msg::Installed {
+                    results,
+                    reboot_needed,
+                    stopped,
+                } => {
+                    self.busy = false;
+                    for r in &results {
+                        let level = if r.ok { Level::Ok } else { Level::Error };
+                        self.add_log(
+                            level,
+                            format!(
+                                "{} {}: {}",
+                                if r.ok { "OK  " } else { "FAIL" },
+                                r.update,
+                                r.detail
+                            ),
+                        );
+                    }
+                    if let Some(why) = stopped {
+                        // Nothing changed, so the list stays for another try.
+                        self.mood = Mood::Sad;
+                        self.bubble = format!("I stopped before changing anything: {why}");
+                        continue;
+                    }
+                    let failed = results.iter().filter(|r| !r.ok).count();
+                    if failed > 0 {
+                        self.mood = Mood::Sad;
+                        self.bubble = format!(
+                            "{} of {} updated, but {failed} failed. Show details to see why.",
+                            results.len() - failed,
+                            results.len()
+                        );
+                    } else {
+                        self.mood = Mood::Happy;
+                        self.bubble = format!("Done! {} driver(s) updated.", results.len());
+                    }
+                    if reboot_needed {
+                        self.restart_offered = true;
+                        self.bubble.push_str(" Windows needs a restart to finish. Restart now, or later when it suits you.");
+                    }
+                    self.rows.clear();
+                    self.empty_text = "Press Scan again to check for more.".into();
+                }
+                Msg::Failed(e) => {
+                    self.busy = false;
+                    self.mood = Mood::Sad;
+                    self.percent = Some(0.0);
+                    self.bubble = format!("Oops, something went wrong: {e}");
+                    self.add_log(Level::Error, e);
+                }
+            }
+        }
+    }
+
+    fn shown_mood(&mut self, t: f64) -> Mood {
+        if self.busy {
+            return Mood::Working;
+        }
+        if self.mood == Mood::Idle {
+            if t > self.next_blink {
+                self.blink_until = t + 0.15;
+                self.next_blink = t + 3.0 + (t * 7.3).sin().abs() * 2.5;
+            }
+            if t < self.blink_until {
+                return Mood::Blink;
+            }
+        }
+        self.mood
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, t: f64) {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(128.0, 136.0), Sense::hover());
+            let bob = if self.busy {
+                (t * 8.0).sin() * 4.0
+            } else {
+                (t * 1.6).sin() * 2.0
+            } as f32;
+            let mood = self.shown_mood(t);
+            mascot::paint(
+                ui.painter(),
+                rect.min + Vec2::new(0.0, 4.0 + bob),
+                8.0,
+                mood,
+            );
+
+            ui.add_space(20.0);
+            ui.vertical(|ui| {
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("Driver Buddy")
+                        .font(FontId::new(30.0, bold()))
+                        .color(TITLE),
+                );
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(12.0)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(&self.bubble).size(14.5).color(TEXT));
+                    });
+            });
+        });
+    }
+
+    /// Named steps with check marks, then what's happening right now and the bar.
+    fn progress(&self, ui: &mut egui::Ui, t: f64) {
+        if !self.stages.is_empty() {
+            stepper(ui, &self.stages, self.stage, self.busy, t);
+            ui.add_space(12.0);
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&self.step_text).size(13.0).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(p) = self.percent {
+                    ui.label(
+                        RichText::new(format!("{p:.0}%"))
+                            .size(13.0)
+                            .color(MUTED)
+                            .strong(),
+                    );
+                }
+            });
+        });
+        ui.add_space(2.0);
+        bar(ui, self.percent, t);
+    }
+
+    fn update_list(&mut self, ui: &mut egui::Ui, height: f32) {
+        Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(10.0)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // `height` is the card's outer height; take off the padding and border.
+                ui.set_height((height - 22.0).max(60.0));
+                if self.rows.is_empty() {
+                    let hints = self.hints.clone();
+                    ui.vertical_centered(|ui| {
+                        let hints_height = hints.len() as f32 * 54.0;
+                        ui.add_space(
+                            ((ui.available_height() - hints_height) / 2.0 - 12.0).max(8.0),
+                        );
+                        ui.label(RichText::new(&self.empty_text).size(14.0).color(FAINT));
+                    });
+                    if !hints.is_empty() {
+                        ui.add_space(14.0);
+                        vendor_hints(ui, &hints);
+                    }
+                    return;
+                }
+                let busy = self.busy;
+                let hints = self.hints.clone();
+                egui::ScrollArea::vertical()
+                    .id_salt("updates")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Device and New share whatever the fixed columns (checkbox, Now, From, gaps, scrollbar) leave.
+                        let flexible =
+                            (ui.available_width() - 20.0 - 56.0 - 64.0 - 100.0 - 12.0).max(300.0);
+                        let (device_w, new_w) = (flexible * 0.45, flexible * 0.55);
+                        egui::Grid::new("updates")
+                            .num_columns(5)
+                            .spacing([14.0, 10.0])
+                            .striped(false)
+                            .show(ui, |ui| {
+                                for h in ["", "Device", "Now", "New", "From"] {
+                                    ui.label(RichText::new(h).size(12.5).color(MUTED).strong());
+                                }
+                                ui.end_row();
+                                for row in &mut self.rows {
+                                    let check = ui.add_enabled(
+                                        !busy,
+                                        egui::Checkbox::without_text(&mut row.selected),
+                                    );
+                                    if !busy {
+                                        check.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    }
+                                    fixed_width(ui, device_w, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&row.device).color(TEXT),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                    fixed_width(ui, 64.0, |ui| {
+                                        ui.label(RichText::new(&row.installed).color(TEXT));
+                                    });
+                                    fixed_width(ui, new_w, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&row.latest).color(TEXT),
+                                            )
+                                            .wrap(),
+                                        )
+                                        .on_hover_text(format!("Download size: {}", row.size));
+                                    });
+                                    fixed_width(ui, 100.0, |ui| {
+                                        ui.label(RichText::new(&row.source).color(MUTED));
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                        if !hints.is_empty() {
+                            ui.add_space(14.0);
+                            vendor_hints(ui, &hints);
+                        }
+                    });
+            });
+    }
+
+    /// The log panel, shown above the bottom row while "Show details" is on.
+    fn details(&mut self, ui: &mut egui::Ui) {
+        if self.details_open {
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(8.0)
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("log")
+                        .max_height(110.0)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for (level, line) in &self.log {
+                                let color = match level {
+                                    Level::Info => TEXT,
+                                    Level::Ok => GREEN,
+                                    Level::Warn => AMBER,
+                                    Level::Error => RED,
+                                };
+                                ui.label(RichText::new(line).monospace().size(11.5).color(color));
+                            }
+                        });
+                    if link(ui, "Open log folder").clicked() {
+                        let _ = std::fs::create_dir_all(engine::logs_dir());
+                        let _ = Command::new("explorer").arg(engine::logs_dir()).spawn();
+                    }
+                });
+            ui.add_space(10.0);
+        }
+    }
+
+    /// Bottom row: the details toggle on the left, one main action on the right.
+    fn bottom_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let label = if self.details_open {
+                "Hide details"
+            } else {
+                "Show details"
+            };
+            if link(ui, label).clicked() {
+                self.details_open = !self.details_open;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.restart_offered {
+                    if pill_icon(ui, Some(Icon::Restart), "Restart now", true, true).clicked() {
+                        self.restart_now();
+                    }
+                    ui.add_space(6.0);
+                    if pill(ui, "Later", false, true).clicked() {
+                        self.restart_offered = false;
+                    }
+                } else if !self.rows.is_empty() {
+                    if pill_icon(ui, Some(Icon::Download), "Update all", true, !self.busy).clicked()
+                    {
+                        self.start_install();
+                    }
+                    ui.add_space(6.0);
+                    if pill_icon(ui, Some(Icon::Search), "Scan again", false, !self.busy).clicked()
+                    {
+                        self.start_scan();
+                    }
+                } else {
+                    let label = if self.scanned_once {
+                        "Scan again"
+                    } else {
+                        "Start scan"
+                    };
+                    if pill_icon(ui, Some(Icon::Search), label, true, !self.busy).clicked() {
+                        self.start_scan();
+                    }
+                }
+            });
+        });
+    }
+
+    /// Custom title bar: drag to move, double-click to maximize, mascot + name, and the
+    /// menu, minimize, maximize and close buttons in the app's colors.
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let height = 38.0;
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let (bar, response) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), height),
+            Sense::click_and_drag(),
+        );
+        if response.double_clicked() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        } else if response.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let painter = ui.painter();
+        mascot::paint(
+            painter,
+            Pos2::new(bar.left() + 14.0, bar.top() + 9.0),
+            1.25,
+            Mood::Idle,
+        );
+        let name = painter.text(
+            Pos2::new(bar.left() + 42.0, bar.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Driver Buddy",
+            FontId::new(13.0, FontFamily::Proportional),
+            MUTED,
+        );
+        // The version, quietly next to the name: handy when someone reports a problem.
+        painter.text(
+            Pos2::new(name.right() + 8.0, bar.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!("v{}", updater::current_version()),
+            FontId::new(12.0, FontFamily::Proportional),
+            FAINT,
+        );
+
+        let button = Vec2::new(46.0, height);
+        let close_rect = Rect::from_min_size(Pos2::new(bar.right() - button.x, bar.top()), button);
+        let max_rect =
+            Rect::from_min_size(Pos2::new(close_rect.left() - button.x, bar.top()), button);
+        let min_rect =
+            Rect::from_min_size(Pos2::new(max_rect.left() - button.x, bar.top()), button);
+        let menu_rect =
+            Rect::from_min_size(Pos2::new(min_rect.left() - button.x, bar.top()), button);
+
+        let hand = egui::CursorIcon::PointingHand;
+        let close = ui
+            .interact(
+                close_rect,
+                ui.scope_id().with("title-close"),
+                Sense::click(),
+            )
+            .on_hover_text("Close")
+            .on_hover_cursor(hand);
+        let maximize = ui
+            .interact(max_rect, ui.scope_id().with("title-max"), Sense::click())
+            .on_hover_text(if maximized { "Restore" } else { "Maximize" })
+            .on_hover_cursor(hand);
+        let minimize = ui
+            .interact(min_rect, ui.scope_id().with("title-min"), Sense::click())
+            .on_hover_text("Minimize")
+            .on_hover_cursor(hand);
+        let menu = ui
+            .interact(menu_rect, ui.scope_id().with("title-menu"), Sense::click())
+            .on_hover_text("Menu")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        // "Update available" badge, so a dismissed update stays one click away.
+        if let Some(release) = &self.update {
+            let text = "Update available";
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(text.into(), FontId::new(12.5, bold()), Color32::WHITE);
+            let size = Vec2::new(galley.size().x + 22.0, 24.0);
+            let badge = Rect::from_min_size(
+                Pos2::new(
+                    menu_rect.left() - size.x - 6.0,
+                    bar.center().y - size.y / 2.0,
+                ),
+                size,
+            );
+            let resp = ui
+                .interact(badge, ui.scope_id().with("title-update"), Sense::click())
+                .on_hover_text(format!("Version {} is ready to install", release.version))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let fill = if resp.hovered() {
+                Color32::from_rgb(0xC9, 0x66, 0x47)
+            } else {
+                ORANGE
+            };
+            ui.painter().rect_filled(badge, 12.0, fill);
+            ui.painter()
+                .galley(badge.center() - galley.size() / 2.0, galley, Color32::WHITE);
+            if resp.clicked() {
+                self.update_dialog = true;
+            }
+        }
+
+        let painter = ui.painter();
+        for (resp, rect) in [
+            (&minimize, min_rect),
+            (&maximize, max_rect),
+            (&menu, menu_rect),
+        ] {
+            if resp.hovered() {
+                painter.rect_filled(rect, 0.0, SOFT);
+            }
+        }
+        // Maximize: one square. Restore: two overlapping squares, like Windows.
+        let c = max_rect.center();
+        let line = Stroke::new(1.1, TEXT);
+        if maximized {
+            let back = Rect::from_min_size(Pos2::new(c.x - 3.0, c.y - 6.0), Vec2::splat(8.0));
+            let front = Rect::from_min_size(Pos2::new(c.x - 5.0, c.y - 3.5), Vec2::splat(8.0));
+            painter.line_segment([back.left_top(), back.right_top()], line);
+            painter.line_segment(
+                [back.right_top(), back.right_bottom() - Vec2::new(0.0, 2.5)],
+                line,
+            );
+            painter.rect_filled(front, 0.0, if maximize.hovered() { SOFT } else { BG });
+            painter.rect_stroke(front, 0.0, line, StrokeKind::Inside);
+        } else {
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(10.0)),
+                0.0,
+                line,
+                StrokeKind::Inside,
+            );
+        }
+        let c = menu_rect.center();
+        for dx in [-6.0, 0.0, 6.0] {
+            painter.circle_filled(Pos2::new(c.x + dx, c.y), 1.6, TEXT);
+        }
+        let close_color = if close.hovered() {
+            painter.rect_filled(close_rect, 0.0, Color32::from_rgb(0xC4, 0x2B, 0x1C));
+            Color32::WHITE
+        } else {
+            TEXT
+        };
+        let c = min_rect.center();
+        painter.line_segment(
+            [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
+            Stroke::new(1.2, TEXT),
+        );
+        let c = close_rect.center();
+        let s = Stroke::new(1.2, close_color);
+        painter.line_segment(
+            [
+                Pos2::new(c.x - 5.0, c.y - 5.0),
+                Pos2::new(c.x + 5.0, c.y + 5.0),
+            ],
+            s,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(c.x - 5.0, c.y + 5.0),
+                Pos2::new(c.x + 5.0, c.y - 5.0),
+            ],
+            s,
+        );
+
+        if minimize.clicked() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if maximize.clicked() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        if close.clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        let ctx = ui.ctx().clone();
+        // Fixed width, opening below the ⋯ button and lined up with its right edge.
+        egui::Popup::menu(&menu)
+            .width(MENU_WIDTH)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(4.0)
+            .show(|ui| {
+                ui.set_width(MENU_WIDTH);
+                let installed = install::is_installed_copy();
+                let check_label = if self.checking_update {
+                    "Checking for updates..."
+                } else {
+                    "Check for updates"
+                };
+                if menu_item(ui, check_label, !self.checking_update).clicked() {
+                    self.check_for_update(&ctx, true);
+                }
+                if let Some(release) = &self.update {
+                    if menu_item(ui, &format!("Update to version {}", release.version), true)
+                        .clicked()
+                    {
+                        self.update_dialog = true;
+                    }
+                }
+                if !installed && menu_item(ui, "Install on this PC", true).clicked() {
+                    self.open_setup();
+                }
+                if menu_item(ui, "Open log folder", true).clicked() {
+                    let _ = std::fs::create_dir_all(engine::logs_dir());
+                    let _ = Command::new("explorer").arg(engine::logs_dir()).spawn();
+                }
+                if menu_item(ui, "About Driver Buddy", true).clicked() {
+                    self.about_dialog = true;
+                }
+                if installed {
+                    ui.separator();
+                    if menu_item(ui, "Uninstall Driver Buddy", !self.busy).clicked() {
+                        self.uninstall_dialog = Some(UninstallStage::Confirm);
+                    }
+                }
+            });
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        // Not on top of the setup screens; the title-bar badge still shows.
+        if !self.update_dialog || self.setup.is_some() {
+            return;
+        }
+        let downloading = self.update_progress;
+        let response = egui::Modal::new(egui::Id::unique("update-dialog"))
+            .frame(dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                if let Some(p) = downloading {
+                    ui.label(
+                        RichText::new("Updating Driver Buddy")
+                            .font(FontId::new(19.0, bold()))
+                            .color(TITLE),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Downloading version {}... {:.0}%",
+                            release.version,
+                            p * 100.0
+                        ))
+                        .color(TEXT),
+                    );
+                    ui.add_space(8.0);
+                    bar(ui, Some(p * 100.0), 0.0);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Driver Buddy restarts by itself when it's done.")
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                    return;
+                }
+                ui.label(
+                    RichText::new("A new version is ready")
+                        .font(FontId::new(19.0, bold()))
+                        .color(TITLE),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Driver Buddy {} is available. You have {}.",
+                        release.version,
+                        updater::current_version()
+                    ))
+                    .color(TEXT),
+                );
+                if !release.notes.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("What's new").size(12.5).color(MUTED).strong());
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(BG)
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("release-notes")
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&release.notes).size(13.0).color(TEXT));
+                                });
+                        });
+                }
+                if let Some(err) = &self.update_error {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(err).color(RED));
+                }
+                if self.busy {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Finish the current driver update first.")
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if link(ui, "View on GitHub").clicked() {
+                        open_url(&release.page);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if self.update_error.is_some() {
+                            "Try again"
+                        } else {
+                            "Update now"
+                        };
+                        if pill_icon(ui, Some(Icon::Download), label, true, !self.busy).clicked() {
+                            self.start_app_update(ctx);
+                        }
+                        ui.add_space(6.0);
+                        if pill(ui, "Later", false, true).clicked() {
+                            self.dismiss_update(&release);
+                        }
+                    });
+                });
+            });
+        // Esc or a click outside counts as "Later", except while downloading.
+        if response.should_close() && downloading.is_none() {
+            self.dismiss_update(&release);
+        }
+    }
+
+    fn dismiss_update(&mut self, release: &Release) {
+        self.update_dialog = false;
+        self.update_error = None;
+        self.settings.dismissed_update = Some(release.version.clone());
+        self.settings.save();
+    }
+
+    // ------------------------------------------------------------- setup screens
+
+    /// What to show for a copy that isn't the installed one, or None to go straight to the app.
+    fn initial_setup(settings: &Settings) -> Option<Setup> {
+        if install::is_installed_copy() || settings.install_prompt_dismissed {
+            return None;
+        }
+        let download = install::downloaded_copy();
+        let screen = match install::installed_version() {
+            Some(version) => SetupScreen::AlreadyInstalled { version },
+            None => SetupScreen::Welcome,
+        };
+        Some(Setup {
+            screen,
+            desktop_shortcut: true,
+            delete_download: download.is_some(),
+            download,
+        })
+    }
+
+    fn open_setup(&mut self) {
+        let download = install::downloaded_copy();
+        self.setup = Some(Setup {
+            screen: SetupScreen::Welcome,
+            desktop_shortcut: true,
+            delete_download: download.is_some(),
+            download,
+        });
+    }
+
+    fn skip_setup(&mut self) {
+        self.setup = None;
+        self.settings.install_prompt_dismissed = true;
+        self.settings.save();
+    }
+
+    fn run_install(&mut self, desktop: bool) {
+        let Some(setup) = &mut self.setup else { return };
+        setup.screen = match install::install_self(desktop) {
+            Ok(exe) => SetupScreen::Done { exe, desktop },
+            Err(e) => SetupScreen::Failed(e),
+        };
+    }
+
+    /// Starts the installed copy, removes the download if asked, and closes this one.
+    fn open_installed(&mut self, ctx: &egui::Context, exe: &std::path::Path) {
+        if let Some(setup) = &self.setup {
+            if setup.delete_download {
+                if let Some(path) = &setup.download {
+                    install::delete_on_exit(path.clone());
+                }
+            }
+        }
+        let _ = Command::new(exe).arg("--wait").spawn();
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn setup_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: f64) {
+        let Some(setup) = self.setup.clone() else {
+            return;
+        };
+        let bob = ((t * 1.6).sin() * 2.0) as f32;
+        let mood = match setup.screen {
+            SetupScreen::Done { .. } => Mood::Happy,
+            SetupScreen::Failed(_) => Mood::Sad,
+            _ => Mood::Idle,
+        };
+        ui.vertical_centered(|ui| {
+            ui.add_space(18.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(112.0, 120.0), Sense::hover());
+            mascot::paint(
+                ui.painter(),
+                rect.min + Vec2::new(0.0, 4.0 + bob),
+                7.0,
+                mood,
+            );
+            ui.add_space(14.0);
+        });
+
+        let this_version = updater::current_version();
+        match &setup.screen {
+            SetupScreen::Welcome => {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Welcome to Driver Buddy")
+                            .font(FontId::new(26.0, bold()))
+                            .color(TITLE),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Keeps your drivers up to date, the easy way.")
+                            .size(15.0)
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(22.0);
+                setup_card(ui, |ui| {
+                    feature_row(ui, "Finds outdated drivers on Microsoft Update and NVIDIA");
+                    feature_row(ui, "Makes a restore point before it changes anything");
+                    feature_row(ui, "Updates itself when a new version comes out");
+                });
+                ui.add_space(16.0);
+                let s = self.setup.as_mut().unwrap();
+                checkbox(ui, &mut s.desktop_shortcut, "Add a shortcut to my desktop");
+                if s.download.is_some() {
+                    checkbox(
+                        ui,
+                        &mut s.delete_download,
+                        "Delete the downloaded file afterwards",
+                    );
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Installs just for you, in your user folder. No admin rights needed.",
+                    )
+                    .size(12.5)
+                    .color(FAINT),
+                );
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    if link(ui, "Try it without installing").clicked() {
+                        self.skip_setup();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill(ui, "Install Driver Buddy", true, true).clicked() {
+                            let desktop = self.setup.as_ref().is_some_and(|s| s.desktop_shortcut);
+                            self.run_install(desktop);
+                        }
+                    });
+                });
+            }
+            SetupScreen::AlreadyInstalled { version } => {
+                let newer = updater::is_newer(this_version, version);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Driver Buddy is already installed").font(FontId::new(24.0, bold())).color(TITLE));
+                    ui.add_space(6.0);
+                    let text = if newer {
+                        format!("You have version {version}. This download is version {this_version}, a newer one.")
+                    } else {
+                        format!("Version {version} is installed on this PC. You don't need this download.")
+                    };
+                    ui.label(RichText::new(text).size(14.5).color(MUTED));
+                });
+                ui.add_space(22.0);
+                let s = self.setup.as_mut().unwrap();
+                if s.download.is_some() {
+                    checkbox(
+                        ui,
+                        &mut s.delete_download,
+                        "Delete the downloaded file afterwards",
+                    );
+                    ui.add_space(14.0);
+                }
+                ui.horizontal(|ui| {
+                    if link(ui, "Use this copy instead").clicked() {
+                        self.skip_setup();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if newer {
+                            if pill(ui, &format!("Update to {this_version}"), true, true).clicked()
+                            {
+                                // Updating keeps the existing shortcuts; it doesn't add a desktop one unasked.
+                                self.run_install(false);
+                            }
+                        } else if pill(ui, "Open Driver Buddy", true, true).clicked() {
+                            self.open_installed(ctx, &install::installed_exe());
+                        }
+                    });
+                });
+            }
+            SetupScreen::Done { exe, desktop } => {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("You're all set!")
+                            .font(FontId::new(26.0, bold()))
+                            .color(TITLE),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Driver Buddy is installed and ready.")
+                            .size(15.0)
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(22.0);
+                setup_card(ui, |ui| {
+                    check_row(ui, "Installed for your account");
+                    check_row(
+                        ui,
+                        "Added to the Start menu: just search for \"Driver Buddy\"",
+                    );
+                    if *desktop {
+                        check_row(ui, "Shortcut on your desktop");
+                    }
+                    check_row(ui, "Listed in Installed apps, so you can remove it anytime");
+                });
+                ui.add_space(22.0);
+                let exe = exe.clone();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill(ui, "Open Driver Buddy", true, true).clicked() {
+                            self.open_installed(ctx, &exe);
+                        }
+                    });
+                });
+            }
+            SetupScreen::Failed(e) => {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("That didn't work")
+                            .font(FontId::new(24.0, bold()))
+                            .color(TITLE),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(e).color(RED));
+                });
+                ui.add_space(22.0);
+                ui.horizontal(|ui| {
+                    if link(ui, "Try it without installing").clicked() {
+                        self.skip_setup();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill(ui, "Try again", true, true).clicked() {
+                            if let Some(s) = &mut self.setup {
+                                s.screen = SetupScreen::Welcome;
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    fn about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.about_dialog {
+            return;
+        }
+        let response = egui::Modal::new(egui::Id::unique("about-dialog")).frame(dialog_frame()).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.vertical_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(80.0), Sense::hover());
+                mascot::paint(ui.painter(), rect.min, 5.0, Mood::Happy);
+                ui.add_space(8.0);
+                ui.label(RichText::new("Driver Buddy").font(FontId::new(22.0, bold())).color(TITLE));
+                ui.label(RichText::new(format!("Version {}", updater::current_version())).color(MUTED));
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Finds outdated drivers and updates them from Windows Update and NVIDIA, with a restore point first.")
+                        .color(TEXT),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Free and open source (MIT license). Made by Appixo.").size(12.5).color(MUTED));
+                ui.add_space(14.0);
+            });
+            ui.horizontal(|ui| {
+                if link(ui, "View on GitHub").clicked() {
+                    open_url(install::REPO_URL);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill(ui, "Close", true, true).clicked() {
+                        self.about_dialog = false;
+                    }
+                });
+            });
+        });
+        if response.should_close() {
+            self.about_dialog = false;
+        }
+    }
+
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_close {
+            return;
+        }
+        egui::Modal::new(egui::Id::unique("confirm-close")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(
+                RichText::new("Driver Buddy is still working")
+                    .font(FontId::new(17.0, bold()))
+                    .color(TITLE),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Closing now could leave a driver half installed. Close anyway?")
+                    .color(TEXT),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill(ui, "Keep working", true, true).clicked() {
+                        self.confirm_close = false;
+                    }
+                    ui.add_space(6.0);
+                    if pill(ui, "Close anyway", false, true).clicked() {
+                        self.confirm_close = false;
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                })
+            });
+        });
+    }
+}
+
+impl eframe::App for DriverBuddyApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.receive();
+        self.receive_update_events(ctx);
+        if self.last_update_check.elapsed() > UPDATE_CHECK_EVERY {
+            self.check_for_update(ctx, false);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.busy && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        // Keeps the mascot and the sliding bar moving.
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let t = self.started.elapsed().as_secs_f64();
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG))
+            .show(ui, |ui| {
+                let window = ui.max_rect();
+                self.title_bar(ui);
+                if self.setup.is_some() {
+                    // First run from a download: the setup screens take the whole window.
+                    Frame::new()
+                        .inner_margin(Margin {
+                            left: 40,
+                            right: 40,
+                            top: 4,
+                            bottom: 22,
+                        })
+                        .show(ui, |ui| {
+                            self.setup_screen(ui, &ctx, t);
+                        });
+                } else {
+                    Frame::new()
+                        .inner_margin(Margin {
+                            left: 24,
+                            right: 24,
+                            top: 4,
+                            bottom: 22,
+                        })
+                        .show(ui, |ui| {
+                            self.header(ui, t);
+                            ui.add_space(16.0);
+                            // Nothing to show before the first scan: no empty "0%" bar.
+                            if self.scanned_once || self.busy {
+                                self.progress(ui, t);
+                                ui.add_space(16.0);
+                            }
+
+                            // The list takes whatever the bottom section (details, buttons) leaves.
+                            // That section's height is measured each frame, so the buttons always fit.
+                            let list_height =
+                                (ui.available_height() - self.bottom_height).max(140.0);
+                            self.update_list(ui, list_height);
+                            let bottom_start = ui.cursor().top();
+                            ui.add_space(14.0);
+                            self.details(ui);
+                            self.bottom_row(ui);
+
+                            let measured = ui.cursor().top() - bottom_start;
+                            if (measured - self.bottom_height).abs() > 0.5 {
+                                self.bottom_height = measured;
+                                ui.ctx().request_repaint();
+                            }
+                        });
+                }
+                let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                if !maximized {
+                    resize_edges(ui, window);
+                    // Without the Windows frame, a thin border keeps the window's edge visible on any background.
+                    ui.painter().rect_stroke(
+                        window,
+                        0.0,
+                        Stroke::new(1.0, Color32::from_rgb(0xCF, 0xC1, 0xAF)),
+                        StrokeKind::Inside,
+                    );
+                }
+            });
+        self.update_dialog(&ctx);
+        self.about_dialog(&ctx);
+        self.uninstall_dialog(&ctx);
+        self.close_dialog(&ctx);
+    }
+}
+
+// ------------------------------------------------------------------ setup screens
+
+#[derive(Clone)]
+struct Setup {
+    screen: SetupScreen,
+    desktop_shortcut: bool,
+    delete_download: bool,
+    /// This exe's path when it was run from Downloads.
+    download: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+enum SetupScreen {
+    Welcome,
+    AlreadyInstalled { version: String },
+    Done { exe: PathBuf, desktop: bool },
+    Failed(String),
+}
+
+fn setup_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(12.0)
+        .inner_margin(Margin::symmetric(18, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.0;
+            add(ui);
+        });
+}
+
+/// A line with a small orange dot in front.
+fn feature_row(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 18.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.5, ORANGE);
+        ui.label(RichText::new(text).size(14.0).color(TEXT));
+    });
+}
+
+/// A line with an orange check mark in front.
+fn check_row(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
+        let c = rect.center();
+        ui.painter().circle_filled(c, 9.0, ORANGE);
+        let s = Stroke::new(1.8, Color32::WHITE);
+        ui.painter().line_segment(
+            [
+                Pos2::new(c.x - 4.0, c.y + 0.5),
+                Pos2::new(c.x - 1.0, c.y + 3.5),
+            ],
+            s,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(c.x - 1.0, c.y + 3.5),
+                Pos2::new(c.x + 4.5, c.y - 3.0),
+            ],
+            s,
+        );
+        ui.add_space(4.0);
+        ui.label(RichText::new(text).size(14.0).color(TEXT));
+    });
+}
+
+fn checkbox(ui: &mut egui::Ui, value: &mut bool, text: &str) {
+    ui.checkbox(value, RichText::new(text).size(14.0).color(TEXT))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+// ------------------------------------------------------------------ uninstall screen
+
+#[derive(Clone)]
+enum UninstallStage {
+    Confirm,
+    Done,
+    Failed(String),
+}
+
+enum UninstallAction {
+    Uninstall,
+    Keep,
+    Close,
+}
+
+/// The uninstall screen's content, shared by the in-app dialog and the standalone window that
+/// Windows' Installed apps list opens.
+fn uninstall_body(ui: &mut egui::Ui, stage: &UninstallStage) -> Option<UninstallAction> {
+    let mut action = None;
+    let (mood, title, text) = match stage {
+        UninstallStage::Confirm => (
+            Mood::Sad,
+            "Uninstall Driver Buddy?".to_string(),
+            "This removes Driver Buddy, its Start menu entry and its logs. Your drivers stay exactly as they are."
+                .to_string(),
+        ),
+        UninstallStage::Done => (
+            Mood::Happy,
+            "Driver Buddy was removed".to_string(),
+            "Thanks for giving it a try. You can always download it again from GitHub.".to_string(),
+        ),
+        UninstallStage::Failed(e) => (Mood::Sad, "Couldn't uninstall Driver Buddy".to_string(), e.clone()),
+    };
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+        mascot::paint(ui.painter(), rect.min, 4.0, mood);
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(title)
+                .font(FontId::new(19.0, bold()))
+                .color(TITLE),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(text).color(if matches!(stage, UninstallStage::Failed(_)) {
+                RED
+            } else {
+                TEXT
+            }),
+        );
+        ui.add_space(18.0);
+    });
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match stage {
+            UninstallStage::Confirm => {
+                if pill(ui, "Uninstall", true, true).clicked() {
+                    action = Some(UninstallAction::Uninstall);
+                }
+                ui.add_space(6.0);
+                if pill(ui, "Keep Driver Buddy", false, true).clicked() {
+                    action = Some(UninstallAction::Keep);
+                }
+            }
+            UninstallStage::Done => {
+                if pill(ui, "Close", true, true).clicked() {
+                    action = Some(UninstallAction::Close);
+                }
+            }
+            UninstallStage::Failed(_) => {
+                if pill(ui, "Try again", true, true).clicked() {
+                    action = Some(UninstallAction::Uninstall);
+                }
+                ui.add_space(6.0);
+                if pill(ui, "Close", false, true).clicked() {
+                    action = Some(UninstallAction::Keep);
+                }
+            }
+        });
+    });
+    action
+}
+
+/// The small window `DriverBuddy.exe --uninstall` shows (that's what Windows' Installed apps runs).
+pub struct UninstallApp {
+    stage: UninstallStage,
+}
+
+impl UninstallApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
+        UninstallApp {
+            stage: UninstallStage::Confirm,
+        }
+    }
+}
+
+impl eframe::App for UninstallApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG))
+            .show(ui, |ui| {
+                let window = ui.max_rect();
+                mini_title_bar(ui, "Uninstall Driver Buddy");
+                let mut action = None;
+                Frame::new()
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: 8,
+                        bottom: 20,
+                    })
+                    .show(ui, |ui| {
+                        action = uninstall_body(ui, &self.stage);
+                    });
+                match action {
+                    Some(UninstallAction::Uninstall) => {
+                        self.stage = if crate::single_instance::other_is_running() {
+                            // Its files can't be removed while it runs.
+                            UninstallStage::Failed(
+                                "Driver Buddy is still open. Close it first, then try again."
+                                    .into(),
+                            )
+                        } else {
+                            match install::uninstall() {
+                                Ok(()) => UninstallStage::Done,
+                                Err(e) => UninstallStage::Failed(e),
+                            }
+                        };
+                    }
+                    Some(UninstallAction::Keep | UninstallAction::Close) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+                    }
+                    None => {}
+                }
+                ui.painter().rect_stroke(
+                    window,
+                    0.0,
+                    Stroke::new(1.0, Color32::from_rgb(0xCF, 0xC1, 0xAF)),
+                    StrokeKind::Inside,
+                );
+            });
+    }
+}
+
+/// Title bar for small windows: drag to move, mascot + title, close button.
+fn mini_title_bar(ui: &mut egui::Ui, title: &str) {
+    let height = 38.0;
+    let (bar, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height),
+        Sense::click_and_drag(),
+    );
+    if response.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    mascot::paint(
+        ui.painter(),
+        Pos2::new(bar.left() + 14.0, bar.top() + 9.0),
+        1.25,
+        Mood::Idle,
+    );
+    ui.painter().text(
+        Pos2::new(bar.left() + 42.0, bar.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::new(13.0, FontFamily::Proportional),
+        MUTED,
+    );
+    let close_rect = Rect::from_min_size(
+        Pos2::new(bar.right() - 46.0, bar.top()),
+        Vec2::new(46.0, height),
+    );
+    let close = ui
+        .interact(close_rect, ui.scope_id().with("mini-close"), Sense::click())
+        .on_hover_text("Close")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if close.hovered() {
+        ui.painter()
+            .rect_filled(close_rect, 0.0, Color32::from_rgb(0xC4, 0x2B, 0x1C));
+        Color32::WHITE
+    } else {
+        TEXT
+    };
+    let c = close_rect.center();
+    let s = Stroke::new(1.2, color);
+    ui.painter().line_segment(
+        [
+            Pos2::new(c.x - 5.0, c.y - 5.0),
+            Pos2::new(c.x + 5.0, c.y + 5.0),
+        ],
+        s,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(c.x - 5.0, c.y + 5.0),
+            Pos2::new(c.x + 5.0, c.y - 5.0),
+        ],
+        s,
+    );
+    if close.clicked() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+/// Invisible grab zones on the window's edges and corners. Without the Windows frame these replace
+/// its resize borders: hovering shows the resize cursor, dragging hands the resize to Windows.
+/// Registered after the content, so they sit on top of it.
+fn resize_edges(ui: &mut egui::Ui, w: Rect) {
+    use egui::CursorIcon as C;
+    use egui::viewport::ResizeDirection as D;
+    let e = 6.0; // edge thickness
+    let k = 14.0; // corner size
+    let zones = [
+        (
+            Rect::from_min_max(w.left_top(), Pos2::new(w.left() + k, w.top() + k)),
+            D::NorthWest,
+            C::ResizeNwSe,
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(w.right() - k, w.top()),
+                Pos2::new(w.right(), w.top() + k),
+            ),
+            D::NorthEast,
+            C::ResizeNeSw,
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(w.left(), w.bottom() - k),
+                Pos2::new(w.left() + k, w.bottom()),
+            ),
+            D::SouthWest,
+            C::ResizeNeSw,
+        ),
+        (
+            Rect::from_min_max(Pos2::new(w.right() - k, w.bottom() - k), w.right_bottom()),
+            D::SouthEast,
+            C::ResizeNwSe,
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(w.left() + k, w.top()),
+                Pos2::new(w.right() - k, w.top() + e),
+            ),
+            D::North,
+            C::ResizeVertical,
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(w.left() + k, w.bottom() - e),
+                Pos2::new(w.right() - k, w.bottom()),
+            ),
+            D::South,
+            C::ResizeVertical,
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(w.left(), w.top() + k),
+                Pos2::new(w.left() + e, w.bottom() - k),
+            ),
+            D::West,
+            C::ResizeHorizontal,
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(w.right() - e, w.top() + k),
+                Pos2::new(w.right(), w.bottom() - k),
+            ),
+            D::East,
+            C::ResizeHorizontal,
+        ),
+    ];
+    for (i, (rect, direction, cursor)) in zones.into_iter().enumerate() {
+        let resp = ui.interact(rect, ui.scope_id().with(("resize-edge", i)), Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        if resp.drag_started() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
+/// The orange progress bar. `percent` None shows a sliding segment (progress not measurable).
+fn bar(ui: &mut egui::Ui, percent: Option<f32>, t: f64) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, BORDER);
+    match percent {
+        Some(p) => {
+            let mut fill = rect;
+            fill.set_width(rect.width() * (p / 100.0).clamp(0.0, 1.0));
+            if fill.width() > 0.5 {
+                painter.rect_filled(fill, 6.0, ORANGE);
+            }
+        }
+        None => {
+            let w = rect.width();
+            let seg = w * 0.3;
+            let x = ((t * 0.7) % 1.3) as f32 * w - seg;
+            let left = (rect.left() + x).max(rect.left());
+            let right = (rect.left() + x + seg).min(rect.right());
+            if right > left {
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(left, rect.top()),
+                    egui::pos2(right, rect.bottom()),
+                );
+                painter.rect_filled(r, 6.0, ORANGE);
+            }
+        }
+    }
+}
+
+fn dialog_frame() -> Frame {
+    Frame::new()
+        .fill(CARD)
+        .corner_radius(14.0)
+        .inner_margin(Margin::same(22))
+        .stroke(Stroke::new(1.0, BORDER))
+}
+
+const MENU_WIDTH: f32 = 220.0;
+
+/// A menu row: soft highlight on hover, darker while pressed, hand cursor. Disabled rows fade out.
+fn menu_item(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(MENU_WIDTH, 32.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled && resp.hovered() {
+        let fill = if resp.is_pointer_button_down_on() {
+            Color32::from_rgb(0xE2, 0xD6, 0xC7)
+        } else {
+            SOFT
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        FontId::new(13.5, FontFamily::Proportional),
+        if enabled { TEXT } else { FAINT },
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn open_url(url: &str) {
+    if url.starts_with("https://") {
+        let _ = Command::new("explorer").arg(url).spawn();
+    }
+}
+
+/// Cards for AMD/Intel graphics, pointing to the vendor's own driver page.
+fn vendor_hints(ui: &mut egui::Ui, hints: &[VendorHint]) {
+    for h in hints {
+        Frame::new().fill(BG).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&h.device).color(TEXT).strong());
+                    ui.label(
+                        RichText::new(format!("{} doesn't always put its newest graphics driver on Windows Update.", h.vendor))
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if link(ui, &format!("Check {}'s site", h.vendor)).clicked() {
+                        open_url(&h.url);
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+}
+
+/// A grid cell of a set width, so long text wraps at a sensible width instead of a sliver.
+fn fixed_width(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(width);
+        add(ui);
+    });
+}
+
+/// Underlined text link: turns orange on hover, with the hand cursor.
+fn link(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let font = FontId::new(13.5, FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, MUTED);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(0.0, 4.0), Sense::click());
+    let color = if resp.hovered() { ORANGE } else { MUTED };
+    let top = rect.left_top();
+    let baseline = top.y + galley.size().y + 1.0;
+    ui.painter().galley(top, galley, color);
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), baseline),
+            Pos2::new(rect.right(), baseline),
+        ],
+        Stroke::new(1.0, color),
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn bold() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Search,
+    Download,
+    Restart,
+}
+
+/// Draws a 14x14 line icon centered on `c`.
+fn draw_icon(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.7, color);
+    match icon {
+        Icon::Search => {
+            painter.circle_stroke(Pos2::new(c.x - 1.5, c.y - 1.5), 4.6, s);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + 2.0, c.y + 2.0),
+                    Pos2::new(c.x + 5.5, c.y + 5.5),
+                ],
+                s,
+            );
+        }
+        Icon::Download => {
+            painter.line_segment([Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 2.5)], s);
+            painter.line_segment(
+                [Pos2::new(c.x - 3.8, c.y - 1.2), Pos2::new(c.x, c.y + 2.6)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 3.8, c.y - 1.2), Pos2::new(c.x, c.y + 2.6)],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 5.5, c.y + 6.0),
+                    Pos2::new(c.x + 5.5, c.y + 6.0),
+                ],
+                s,
+            );
+        }
+        Icon::Restart => {
+            // An open circle with an arrowhead at its top end.
+            let r = 5.5;
+            let points: Vec<Pos2> = (0..=24)
+                .map(|i| {
+                    let a = (-60.0 + 300.0 * i as f32 / 24.0).to_radians();
+                    Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect();
+            let end = *points.last().unwrap();
+            painter.add(egui::Shape::line(points, s));
+            painter.line_segment([end, Pos2::new(end.x + 3.6, end.y - 0.6)], s);
+            painter.line_segment([end, Pos2::new(end.x + 0.4, end.y - 3.6)], s);
+        }
+    }
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, primary: bool, enabled: bool) -> egui::Response {
+    pill_icon(ui, None, text, primary, enabled)
+}
+
+/// Rounded button with an optional icon. Primary is orange; secondary is soft beige. Both darken on
+/// hover and a bit more while pressed, and show the hand cursor. Disabled buttons fade and ignore clicks.
+fn pill_icon(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    text: &str,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let family = if primary {
+        bold()
+    } else {
+        FontFamily::Proportional
+    };
+    let font = FontId::new(14.0, family);
+    let text_color = if primary { Color32::WHITE } else { TEXT };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), text_color);
+    // Center on the letters, not the line box: Segoe UI's line box has extra room above the letters.
+    // "H" gives the cap height band to center on, the same for every label.
+    let cap = ui
+        .painter()
+        .layout_no_wrap("H".into(), font, text_color)
+        .mesh_bounds;
+
+    let icon_w = if icon.is_some() { 14.0 + 8.0 } else { 0.0 };
+    let content_w = icon_w + galley.size().x;
+    let size = Vec2::new((content_w + 36.0).max(108.0), 36.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+
+    let (normal, hover, pressed) = if primary {
+        (
+            ORANGE,
+            Color32::from_rgb(0xC9, 0x66, 0x47),
+            Color32::from_rgb(0xB5, 0x57, 0x3A),
+        )
+    } else {
+        (
+            SOFT,
+            Color32::from_rgb(0xE2, 0xD6, 0xC7),
+            Color32::from_rgb(0xD6, 0xC8, 0xB6),
+        )
+    };
+    let fill = match (enabled, resp.is_pointer_button_down_on(), resp.hovered()) {
+        (false, _, _) => normal.gamma_multiply(0.45),
+        (true, true, _) => pressed,
+        (true, false, true) => hover,
+        _ => normal,
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(9), fill);
+    let color = if enabled {
+        text_color
+    } else {
+        text_color.gamma_multiply(0.6)
+    };
+
+    let left = rect.center().x - content_w / 2.0;
+    if let Some(icon) = icon {
+        draw_icon(painter, icon, Pos2::new(left + 7.0, rect.center().y), color);
+    }
+    let text_pos = Pos2::new(left + icon_w, rect.center().y - cap.center().y);
+    painter.galley(text_pos, galley, color);
+
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Step indicator: a circle per step, joined by lines. Done steps get a check mark, the current one
+/// a gently pulsing dot, upcoming ones an empty ring. `current` past the last step means all done.
+fn stepper(ui: &mut egui::Ui, names: &[String], current: Option<usize>, busy: bool, t: f64) {
+    let font_done = FontId::new(13.0, FontFamily::Proportional);
+    let font_now = FontId::new(13.0, bold());
+    let n = names.len();
+    let current = current.unwrap_or(0);
+    let galleys: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let (font, color) = if i == current && busy {
+                (font_now.clone(), TITLE)
+            } else if i < current {
+                (font_done.clone(), TEXT)
+            } else {
+                (font_done.clone(), FAINT)
+            };
+            ui.painter().layout_no_wrap(name.clone(), font, color)
+        })
+        .collect();
+
+    let dot = 20.0;
+    let gap = 8.0;
+    let items_w: f32 = galleys.iter().map(|g| dot + gap + g.size().x).sum();
+    let width = ui.available_width();
+    let connector = if n > 1 {
+        ((width - items_w) / (n - 1) as f32).max(16.0)
+    } else {
+        0.0
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, dot), Sense::hover());
+    let painter = ui.painter();
+    let y = rect.center().y;
+    let mut x = rect.left();
+
+    for (i, galley) in galleys.into_iter().enumerate() {
+        let c = Pos2::new(x + dot / 2.0, y);
+        // Only steps that really finished get a check; a job that stopped early leaves its step open.
+        let done = i < current;
+        let now = i == current && busy;
+        if done && !now {
+            painter.circle_filled(c, dot / 2.0, ORANGE);
+            let s = Stroke::new(1.8, Color32::WHITE);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 4.0, c.y + 0.5),
+                    Pos2::new(c.x - 1.0, c.y + 3.5),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 1.0, c.y + 3.5),
+                    Pos2::new(c.x + 4.5, c.y - 3.0),
+                ],
+                s,
+            );
+        } else if now {
+            painter.circle_stroke(c, dot / 2.0 - 1.0, Stroke::new(2.0, ORANGE));
+            let pulse = 3.0 + ((t * 4.0).sin() as f32 + 1.0) * 1.2;
+            painter.circle_filled(c, pulse, ORANGE);
+        } else {
+            painter.circle_stroke(c, dot / 2.0 - 1.0, Stroke::new(1.5, BORDER));
+        }
+        let label_x = x + dot + gap;
+        let w = galley.size().x;
+        painter.galley(Pos2::new(label_x, y - galley.size().y / 2.0), galley, TEXT);
+        x = label_x + w;
+        if i + 1 < n {
+            let line_color = if i < current { ORANGE } else { BORDER };
+            painter.line_segment(
+                [Pos2::new(x + 8.0, y), Pos2::new(x + connector - 8.0, y)],
+                Stroke::new(2.0, line_color),
+            );
+            x += connector;
+        }
+    }
+}
+
+/// Light theme in Driver Buddy's colors, with Segoe UI when Windows has it.
+fn setup_style(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let load = |name: &str| std::fs::read(format!(r"C:\Windows\Fonts\{name}")).ok();
+    let regular = load("segoeui.ttf");
+    let semibold = load("seguisb.ttf").or_else(|| load("segoeuib.ttf"));
+    if let Some(bytes) = regular {
+        fonts
+            .font_data
+            .insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "segoe".into());
+    }
+    let bold_font = if let Some(bytes) = semibold {
+        fonts.font_data.insert(
+            "segoe-semibold".into(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        "segoe-semibold".to_string()
+    } else {
+        fonts.families[&FontFamily::Proportional][0].clone()
+    };
+    let mut bold_family = vec![bold_font];
+    bold_family.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
+    fonts.families.insert(bold(), bold_family);
+    ctx.set_fonts(fonts);
+
+    ctx.set_visuals(egui::Visuals::light());
+    ctx.global_style_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            FontId::new(13.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            FontId::new(14.0, FontFamily::Proportional),
+        );
+        style.visuals.panel_fill = BG;
+        style.visuals.window_fill = CARD;
+        style.visuals.selection.bg_fill = ORANGE;
+        style.visuals.widgets.hovered.weak_bg_fill = SOFT;
+        // Checkboxes: white boxes with a visible border.
+        style.visuals.widgets.inactive.bg_fill = CARD;
+        style.visuals.widgets.inactive.bg_stroke =
+            Stroke::new(1.0, Color32::from_rgb(0xBF, 0xB0, 0x9F));
+        style.visuals.widgets.hovered.bg_fill = CARD;
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ORANGE);
+        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, TEXT);
+    });
+}

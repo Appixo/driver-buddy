@@ -1,0 +1,91 @@
+# Driver Buddy
+
+A small, friendly Windows app that finds outdated drivers and updates them for you, from official sources only.
+
+- **One click:** press **Start scan**, then **Update all**.
+- **Safe:** makes a System Restore point before changing anything, and only installs drivers from Microsoft Update and NVIDIA. NVIDIA installers must be signed by NVIDIA, or they don't run.
+- **No admin prompt until it matters:** scanning runs as you. Windows only asks for admin rights when you press Update all.
+- **Keeps itself up to date:** when a new version is out, Driver Buddy tells you and updates itself in one click.
+- **Free and open source**, no ads, no tracking.
+
+## Download
+
+1. Go to [Releases](https://github.com/Appixo/driver-buddy/releases/latest) and download **DriverBuddy.exe**.
+2. Run it. Windows will probably show **"Windows protected your PC"**, because Driver Buddy isn't code-signed (signing certificates cost money). Click **More info**, then **Run anyway**.
+3. Driver Buddy offers to install itself. Say yes and it adds itself to your Start menu and Windows' Installed apps. No admin rights needed.
+
+Want to check the download? Each release has a `DriverBuddy.exe.sha256` file. Compare it with:
+
+```powershell
+Get-FileHash .\DriverBuddy.exe -Algorithm SHA256
+```
+
+Requires Windows 11, 64-bit. Windows 10 should work but hasn't been tested.
+
+## What it checks
+
+| Source | What it covers |
+| --- | --- |
+| **Microsoft Update** (or Windows Update when Microsoft Update isn't turned on) | Drivers that Intel, AMD, Realtek, Qualcomm, chipset, Wi-Fi, Bluetooth, audio, USB and many other vendors publish through Microsoft |
+| **NVIDIA** | The latest GeForce Game Ready driver for your NVIDIA graphics card, straight from NVIDIA, usually days before it reaches Windows Update |
+
+AMD and Intel don't always put their newest graphics drivers on Windows Update right away. If you have an AMD or Intel graphics card, Driver Buddy shows a link to their own driver page.
+
+## What happens when you press Update all
+
+1. Windows asks for admin rights.
+2. Driver Buddy makes a System Restore point. If that isn't possible (for example, System Protection is off), it stops without changing anything.
+3. NVIDIA: downloads the driver, checks it's signed by NVIDIA, installs it silently, and checks your graphics card reports the new version. If a normal install doesn't take, it retries once as a clean install, which resets NVIDIA Control Panel settings.
+4. Microsoft Update drivers are downloaded and installed through Windows' own update service.
+5. If Windows needs a restart, you choose **Restart now** or **Later**.
+
+Something went wrong? Open **⋯ > Open log folder**, or **Show details** in the window.
+
+## Privacy
+
+Driver Buddy collects nothing and sends nothing about you. It only connects to:
+
+- Microsoft Update / Windows Update, to find and download drivers
+- nvidia.com, to look up and download NVIDIA drivers
+- api.github.com, to check for a new version of Driver Buddy
+
+Logs stay on your PC, in `%LOCALAPPDATA%\Driver Buddy\logs`.
+
+## Uninstall
+
+Settings > Apps > Installed apps > **Driver Buddy** > Uninstall, or **⋯ > Uninstall Driver Buddy** in the app. Your drivers stay as they are.
+
+## For developers
+
+Built with Rust and [egui](https://github.com/emilk/egui).
+
+```powershell
+cargo test --lib
+cargo build --release      # target\release\DriverBuddy.exe
+```
+
+| File | What |
+| --- | --- |
+| `src/main.rs` | Starts the window, or the elevated install helper (`--install <job>`), or the uninstaller (`--uninstall`) |
+| `src/app.rs` | The window: title bar, menu, mascot, progress, update list, dialogs |
+| `src/updater.rs` | Self-update from GitHub releases, with SHA-256 check |
+| `src/settings.rs` | Remembered choices (dismissed update, install prompt) |
+| `src/mascot.rs` | The pixel mascot and its moods |
+| `src/engine/mod.rs` | Scan, hand-off to the elevated helper, install flow |
+| `src/engine/devices.rs` | Installed drivers (WMI) |
+| `src/engine/nvidia.rs` | NVIDIA lookup, download, signature check, silent install |
+| `src/engine/winupdate.rs` | Microsoft Update / Windows Update search and install |
+| `src/engine/install.rs` | Per-user install, Start menu, Installed apps entry, uninstall |
+| `src/engine/system.rs` | Elevation, restore point, signatures, logs |
+
+How installing works: the window writes the chosen updates to a job file and starts `DriverBuddy.exe --install <job>` with admin rights. That helper streams its progress back as JSON lines, which the window shows live. NVIDIA packages are downloaded to `%ProgramData%\Driver Buddy`, which only administrators can change.
+
+### Releasing a new version
+
+1. Bump `version` in `Cargo.toml` and commit.
+2. Tag and push: `git tag v1.1.0` then `git push origin v1.1.0`.
+3. The Release workflow builds `DriverBuddy.exe`, writes its checksum and publishes the release. Running copies of Driver Buddy pick it up within 6 hours, or straight away on their next start.
+
+## License
+
+[MIT](LICENSE)

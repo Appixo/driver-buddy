@@ -1,0 +1,30 @@
+[package]
+name = "driver-buddy"
+version = "1.0.0"
+edition = "2024"
+description = "Driver Buddy: scans for outdated drivers and updates them all"
+
+[[bin]]
+name = "DriverBuddy"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4.45"
+eframe = "0.37.0"
+roxmltree = "0.21.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+ureq = "3.5.2"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_UpdateAgent", "Win32_System_Restore", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip","Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_EnhancedStorage", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Registry","Win32_Security"] }
+winreg = "0.56.0"
+wmi = "0.18.4"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
