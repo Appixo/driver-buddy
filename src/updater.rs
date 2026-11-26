@@ -22,6 +22,20 @@ pub struct Release {
     sha_url: String,
 }
 
+impl Release {
+    /// An example release for the screenshot scenes; it can't be installed.
+    #[doc(hidden)]
+    pub fn demo(version: &str, notes: &str) -> Release {
+        Release {
+            version: version.into(),
+            notes: notes.into(),
+            page: String::new(),
+            exe_url: String::new(),
+            sha_url: String::new(),
+        }
+    }
+}
+
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }

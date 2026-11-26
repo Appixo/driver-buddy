@@ -835,6 +835,7 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "eframe",
+ "image",
  "roxmltree",
  "serde",
  "serde_json",

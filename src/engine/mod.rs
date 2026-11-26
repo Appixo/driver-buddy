@@ -107,6 +107,16 @@ impl Worker {
         }
     }
 
+    /// A worker that does nothing: for the screenshot scenes.
+    pub fn idle() -> Self {
+        let (cmd_tx, _) = channel::<Command>();
+        let (_, msg_rx) = channel::<Msg>();
+        Worker {
+            commands: cmd_tx,
+            messages: msg_rx,
+        }
+    }
+
     pub fn scan(&self) {
         let _ = self.commands.send(Command::Scan);
     }

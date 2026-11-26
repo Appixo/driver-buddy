@@ -86,12 +86,24 @@ pub struct DriverBuddyApp {
 
 impl DriverBuddyApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_style(&cc.egui_ctx);
         updater::cleanup_previous();
         let settings = Settings::load();
+        let setup = Self::initial_setup(&settings);
+        let mut app = Self::build(cc, Worker::start(cc.egui_ctx.clone()), settings, setup);
+        app.check_for_update(&cc.egui_ctx, false);
+        app
+    }
+
+    fn build(
+        cc: &eframe::CreationContext<'_>,
+        worker: Worker,
+        settings: Settings,
+        setup: Option<Setup>,
+    ) -> Self {
+        setup_style(&cc.egui_ctx);
         let (update_tx, update_rx) = channel();
-        let mut app = Self {
-            worker: Worker::start(cc.egui_ctx.clone()),
+        Self {
+            worker,
             rows: Vec::new(),
             mood: Mood::Idle,
             busy: false,
@@ -112,7 +124,7 @@ impl DriverBuddyApp {
             blink_until: 0.0,
             next_blink: 3.0,
             hints: Vec::new(),
-            setup: Self::initial_setup(&settings),
+            setup,
             settings,
             update_tx,
             update_rx,
@@ -126,8 +138,111 @@ impl DriverBuddyApp {
             uninstall_dialog: None,
             stages: Vec::new(),
             stage: None,
-        };
-        app.check_for_update(&cc.egui_ctx, false);
+        }
+    }
+
+    /// The window filled with example data for one scene, without starting the worker, checking for
+    /// updates or touching settings. Used by `examples/screenshots.rs` for the README pictures.
+    #[doc(hidden)]
+    pub fn demo(cc: &eframe::CreationContext<'_>, scene: DemoScene) -> Self {
+        let mut app = Self::build(cc, Worker::idle(), Settings::default(), None);
+        let row =
+            |device: &str, installed: &str, latest: &str, source: &str, size: &str| UpdateRow {
+                device: device.into(),
+                installed: installed.into(),
+                latest: latest.into(),
+                source: source.into(),
+                size: size.into(),
+                selected: true,
+            };
+        let rows = vec![
+            row(
+                "NVIDIA GeForce RTX 4070",
+                "621.40",
+                "622.07",
+                "NVIDIA",
+                "1.05 GB",
+            ),
+            row(
+                "Realtek High Definition Audio",
+                "6.0.9.1",
+                "Realtek Audio Driver Update (6.0.9.9)",
+                "Windows Update",
+                "40.2 MB",
+            ),
+            row(
+                "Intel Wi-Fi 6E AX211",
+                "23.40.0.4",
+                "Intel Wireless Driver Update (23.60.1.2)",
+                "Windows Update",
+                "28.7 MB",
+            ),
+        ];
+        let scan_stages = vec![
+            "Your devices".to_string(),
+            "NVIDIA".into(),
+            "Windows Update".into(),
+        ];
+        let install_stages = vec![
+            "Restore point".to_string(),
+            "NVIDIA driver".into(),
+            "Windows Update".into(),
+        ];
+        let notes = "- Shows the steps of a scan and an install\n- Icons on the main buttons\n- Friendlier install screens";
+        match scene {
+            DemoScene::Welcome => {
+                app.setup = Some(Setup {
+                    screen: SetupScreen::Welcome,
+                    desktop_shortcut: true,
+                    delete_download: true,
+                    download: Some(PathBuf::from("DriverBuddy.exe")),
+                });
+            }
+            DemoScene::Updates => {
+                app.scanned_once = true;
+                app.rows = rows;
+                app.stages = scan_stages;
+                app.stage = Some(3);
+                app.percent = Some(100.0);
+                app.step_text = "Scan finished: 3 update(s) found.".into();
+                app.bubble = "I checked 242 devices and found 3 updates. Press Update all and I'll take care of it.".into();
+                app.update = Some(updater::Release::demo("1.1.0", notes));
+            }
+            DemoScene::Installing => {
+                app.scanned_once = true;
+                app.rows = rows;
+                app.busy = true;
+                app.mood = Mood::Working;
+                app.stages = install_stages;
+                app.stage = Some(1);
+                app.percent = Some(46.0);
+                app.step_text = "Downloading NVIDIA 622.07 (480 of 1,042 MB)".into();
+                app.bubble = "On it! Updating 3 drivers. Feel free to grab a coffee.".into();
+            }
+            DemoScene::Done => {
+                app.scanned_once = true;
+                app.mood = Mood::Happy;
+                app.stages = install_stages;
+                app.stage = Some(3);
+                app.percent = Some(100.0);
+                app.step_text = "All done.".into();
+                app.bubble = "Done! 3 drivers updated. Windows needs a restart to finish. Restart now, or later when it suits you.".into();
+                app.restart_offered = true;
+                app.empty_text = "Everything's installed. Restart when it suits you.".into();
+            }
+            DemoScene::UpdatePopup => {
+                app.scanned_once = true;
+                app.mood = Mood::Happy;
+                app.stages = scan_stages;
+                app.stage = Some(3);
+                app.percent = Some(100.0);
+                app.step_text = "Scan finished: 0 update(s) found.".into();
+                app.bubble = "All 242 devices are up to date. Nothing for you to do!".into();
+                app.empty_text = "Nothing to update.".into();
+                app.update = Some(updater::Release::demo("1.1.0", notes));
+                app.update_dialog = true;
+            }
+        }
         app
     }
 
@@ -398,7 +513,11 @@ impl DriverBuddyApp {
                         self.bubble.push_str(" Windows needs a restart to finish. Restart now, or later when it suits you.");
                     }
                     self.rows.clear();
-                    self.empty_text = "Press Scan again to check for more.".into();
+                    self.empty_text = if self.restart_offered {
+                        "Everything's installed. Restart when it suits you.".into()
+                    } else {
+                        "Press Scan again to check for more.".into()
+                    };
                 }
                 Msg::Failed(e) => {
                     self.busy = false;
@@ -519,49 +638,65 @@ impl DriverBuddyApp {
                     .id_salt("updates")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // Device and New share whatever the fixed columns (checkbox, Now, From, gaps, scrollbar) leave.
+                        // Columns: checkbox | device (with its source underneath) | now | new.
+                        // Device and New share what the checkbox, Now, gaps and scrollbar leave.
+                        let (check_w, now_w, gap) = (22.0, 70.0, 14.0);
                         let flexible =
-                            (ui.available_width() - 20.0 - 56.0 - 64.0 - 100.0 - 12.0).max(300.0);
-                        let (device_w, new_w) = (flexible * 0.45, flexible * 0.55);
+                            (ui.available_width() - check_w - now_w - 3.0 * gap - 12.0).max(300.0);
+                        let (device_w, new_w) = (flexible * 0.46, flexible * 0.54);
                         egui::Grid::new("updates")
-                            .num_columns(5)
-                            .spacing([14.0, 10.0])
+                            .num_columns(4)
+                            .spacing([gap, 14.0])
                             .striped(false)
                             .show(ui, |ui| {
-                                for h in ["", "Device", "Now", "New", "From"] {
-                                    ui.label(RichText::new(h).size(12.5).color(MUTED).strong());
+                                for (h, w) in [
+                                    ("", check_w),
+                                    ("Device", device_w),
+                                    ("Now", now_w),
+                                    ("New", new_w),
+                                ] {
+                                    fixed_width(ui, w, |ui| {
+                                        ui.label(RichText::new(h).size(12.5).color(MUTED).strong());
+                                    });
                                 }
                                 ui.end_row();
                                 for row in &mut self.rows {
-                                    let check = ui.add_enabled(
-                                        !busy,
-                                        egui::Checkbox::without_text(&mut row.selected),
-                                    );
-                                    if !busy {
-                                        check.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    }
+                                    // Every cell top-aligned, so the checkbox lines up with the device name.
+                                    fixed_width(ui, check_w, |ui| {
+                                        let check = ui.add_enabled(
+                                            !busy,
+                                            egui::Checkbox::without_text(&mut row.selected),
+                                        );
+                                        if !busy {
+                                            check.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        }
+                                    });
                                     fixed_width(ui, device_w, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&row.device).color(TEXT),
                                             )
                                             .wrap(),
                                         );
+                                        ui.label(
+                                            RichText::new(format!("via {}", row.source))
+                                                .size(12.0)
+                                                .color(FAINT),
+                                        );
                                     });
-                                    fixed_width(ui, 64.0, |ui| {
+                                    fixed_width(ui, now_w, |ui| {
                                         ui.label(RichText::new(&row.installed).color(TEXT));
                                     });
                                     fixed_width(ui, new_w, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&row.latest).color(TEXT),
                                             )
                                             .wrap(),
-                                        )
-                                        .on_hover_text(format!("Download size: {}", row.size));
-                                    });
-                                    fixed_width(ui, 100.0, |ui| {
-                                        ui.label(RichText::new(&row.source).color(MUTED));
+                                        );
+                                        ui.label(RichText::new(&row.size).size(12.0).color(FAINT));
                                     });
                                     ui.end_row();
                                 }
@@ -937,7 +1072,7 @@ impl DriverBuddyApp {
                                 .id_salt("release-notes")
                                 .max_height(150.0)
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(&release.notes).size(13.0).color(TEXT));
+                                    release_notes(ui, &release.notes);
                                 });
                         });
                 }
@@ -1381,6 +1516,31 @@ impl eframe::App for DriverBuddyApp {
     }
 }
 
+/// Scenes for the README screenshots (see `DriverBuddyApp::demo`).
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DemoScene {
+    Welcome,
+    Updates,
+    Installing,
+    Done,
+    UpdatePopup,
+}
+
+impl DemoScene {
+    pub const ALL: [(&'static str, DemoScene); 5] = [
+        ("welcome", DemoScene::Welcome),
+        ("updates", DemoScene::Updates),
+        ("installing", DemoScene::Installing),
+        ("done", DemoScene::Done),
+        ("update-popup", DemoScene::UpdatePopup),
+    ];
+
+    pub fn from_name(name: &str) -> Option<DemoScene> {
+        Self::ALL.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+    }
+}
+
 // ------------------------------------------------------------------ setup screens
 
 #[derive(Clone)]
@@ -1763,6 +1923,29 @@ fn bar(ui: &mut egui::Ui, percent: Option<f32>, t: f64) {
                 );
                 painter.rect_filled(r, 6.0, ORANGE);
             }
+        }
+    }
+}
+
+/// Release notes from GitHub are Markdown: show headings in bold and list items as bullets, and
+/// drop the "Full Changelog" link line, instead of raw `##` and `*` characters.
+fn release_notes(ui: &mut egui::Ui, notes: &str) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    for line in notes.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with("**Full Changelog**") {
+            continue;
+        }
+        let clean = line.replace("**", "").replace('`', "");
+        if let Some(heading) = clean.strip_prefix('#') {
+            let heading = heading.trim_start_matches('#').trim();
+            ui.label(RichText::new(heading).size(13.0).color(TITLE).strong());
+        } else if let Some(item) = clean
+            .strip_prefix("* ")
+            .or_else(|| clean.strip_prefix("- "))
+        {
+            ui.label(RichText::new(format!("•  {item}")).size(13.0).color(TEXT));
+        } else {
+            ui.label(RichText::new(clean).size(13.0).color(TEXT));
         }
     }
 }

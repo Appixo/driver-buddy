@@ -2,6 +2,10 @@
 
 A small, friendly Windows app that finds outdated drivers and updates them for you, from official sources only.
 
+<p align="center">
+  <img src="docs/screenshots/updates.png" alt="Driver Buddy after a scan, showing three driver updates" width="560">
+</p>
+
 - **One click:** press **Start scan**, then **Update all**.
 - **Safe:** makes a System Restore point before changing anything, and only installs drivers from Microsoft Update and NVIDIA. NVIDIA installers must be signed by NVIDIA, or they don't run.
 - **No admin prompt until it matters:** scanning runs as you. Windows only asks for admin rights when you press Update all.
@@ -21,6 +25,32 @@ Get-FileHash .\DriverBuddy.exe -Algorithm SHA256
 ```
 
 Requires Windows 11, 64-bit. Windows 10 should work but hasn't been tested.
+
+## A quick tour
+
+<p align="center">
+  <img src="docs/screenshots/overview.png" alt="Driver Buddy's window with numbered labels" width="560">
+</p>
+
+1. **Version:** the version you're running.
+2. **Update available:** shows up when a new version of Driver Buddy is out. Click it to update in one go.
+3. **Menu (⋯):** Check for updates, Open log folder, About Driver Buddy, and Uninstall.
+4. **Driver Buddy itself:** tells you what's going on and what to do next.
+5. **Steps and progress:** where a scan or install is, step by step.
+6. **Updates found:** where each driver comes from and how big the download is. Untick anything you want to skip.
+7. **Show details:** the full log of what happened, with a link to the log folder.
+8. **The main button:** always the next step. **Start scan**, then **Update all**, then **Restart now** if Windows needs it.
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/screenshots/welcome.png" alt="Welcome screen"><br><b>First start:</b> install in one click, no admin rights needed</td>
+    <td align="center" width="50%"><img src="docs/screenshots/installing.png" alt="Installing drivers"><br><b>Updating:</b> restore point first, then each driver</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/done.png" alt="All done"><br><b>Done:</b> restart now, or later when it suits you</td>
+    <td align="center"><img src="docs/screenshots/update-popup.png" alt="New version popup"><br><b>New version:</b> update now, or later from the title bar</td>
+  </tr>
+</table>
 
 ## What it checks
 
@@ -63,6 +93,15 @@ Built with Rust and [egui](https://github.com/emilk/egui).
 cargo test --lib
 cargo build --release      # target\release\DriverBuddy.exe
 ```
+
+The README pictures come from `examples/screenshots.rs`, which opens the real window with example data and saves a PNG:
+
+```powershell
+cargo run --example screenshots -- updates docs\screenshots\updates.png
+cargo run --example screenshots -- updates docs\screenshots\overview.png --annotate
+```
+
+Scenes: `welcome`, `updates`, `installing`, `done`, `update-popup`.
 
 | File | What |
 | --- | --- |
