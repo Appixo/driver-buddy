@@ -71,6 +71,9 @@ pub enum Msg {
         level: Level,
         #[serde(default)]
         stage: Option<usize>,
+        /// Where the bar may creep to while `percent` is None (the end of the current step).
+        #[serde(default)]
+        ceiling: Option<f32>,
     },
     Scanned {
         devices: usize,
@@ -167,6 +170,7 @@ impl Reporter {
             text,
             level,
             stage: self.stage,
+            ceiling: fraction.is_none().then_some(self.base + self.span),
         });
     }
 
@@ -287,7 +291,7 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
         "Windows Update".into(),
     ]);
     rep.step(0.0, 10.0);
-    rep.info("Looking at all your devices...", Some(0.0));
+    rep.info("Looking at all your devices...", None);
     let devices =
         devices::installed_drivers().map_err(|e| format!("Couldn't list devices: {e}"))?;
     rep.report(
@@ -409,7 +413,8 @@ fn run_elevated_install(rep: &mut Reporter, job: &Job) -> Msg {
     // The helper announces its own steps once it runs; until then just the waiting message.
     rep.stages(Vec::new());
     rep.step(0.0, 100.0);
-    rep.info("Waiting for you to allow admin rights...", None);
+    // Some(0.0), not None: the bar must not creep while Windows waits for the user.
+    rep.info("Waiting for you to allow admin rights...", Some(0.0));
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => return Msg::Failed(e.to_string()),

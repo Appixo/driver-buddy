@@ -97,6 +97,52 @@ pub fn pixels(mood: Mood) -> Vec<(u8, u8, Color32)> {
     px
 }
 
+/// How the mascot is posed this frame (see `paint_posed`).
+#[derive(Clone, Copy)]
+pub struct Pose {
+    /// Squash and stretch: width and height factors, anchored at the feet.
+    pub sx: f32,
+    pub sy: f32,
+    /// Extra vertical offset of the spark on its head, so it trails the body (follow-through).
+    pub spark_dy: f32,
+    /// Opacity, for crossfading between moods.
+    pub alpha: f32,
+}
+
+impl Default for Pose {
+    fn default() -> Self {
+        Pose {
+            sx: 1.0,
+            sy: 1.0,
+            spark_dy: 0.0,
+            alpha: 1.0,
+        }
+    }
+}
+
+/// Paints the mascot standing with the middle of its feet at `feet`, `cell` points per pixel.
+pub fn paint_posed(painter: &Painter, feet: Pos2, cell: f32, mood: Mood, pose: Pose) {
+    let (w, h) = (cell * pose.sx, cell * pose.sy);
+    for (x, y, c) in pixels(mood) {
+        let spark = y <= 2 && c == SPARK;
+        let dy = if spark { pose.spark_dy } else { 0.0 };
+        let min = Pos2::new(
+            feet.x + (x as f32 - 8.0) * w,
+            feet.y + (y as f32 - 15.0) * h + dy,
+        );
+        let color = if pose.alpha < 1.0 {
+            c.gamma_multiply(pose.alpha)
+        } else {
+            c
+        };
+        painter.rect_filled(
+            Rect::from_min_size(min, Vec2::new(w + 0.4, h + 0.4)),
+            0.0,
+            color,
+        );
+    }
+}
+
 /// Paints the mascot with its top-left corner at `origin`, `cell` points per pixel.
 pub fn paint(painter: &Painter, origin: Pos2, cell: f32, mood: Mood) {
     for (x, y, c) in pixels(mood) {

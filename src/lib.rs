@@ -4,6 +4,7 @@
 pub mod app;
 pub mod engine;
 pub mod mascot;
+pub mod motion;
 pub mod settings;
 pub mod single_instance;
 pub mod updater;
