@@ -106,6 +106,11 @@ pub struct DriverBuddyApp {
     creep_from: f32,
     creep_since: Instant,
     last_tick: Instant,
+    // Window placement: reopen on the monitor and at the size it was left (off in demo scenes).
+    remember_window: bool,
+    hwnd: Option<isize>,
+    placement_restored: bool,
+    placement_checked: Instant,
 }
 
 impl DriverBuddyApp {
@@ -114,6 +119,7 @@ impl DriverBuddyApp {
         let settings = Settings::load();
         let setup = Self::initial_setup(&settings);
         let mut app = Self::build(cc, Worker::start(cc.egui_ctx.clone()), settings, setup);
+        app.remember_window = true;
         app.check_for_update(&cc.egui_ctx, false);
         app
     }
@@ -179,6 +185,10 @@ impl DriverBuddyApp {
             creep_from: 0.0,
             creep_since: Instant::now(),
             last_tick: Instant::now(),
+            remember_window: false,
+            hwnd: None,
+            placement_restored: false,
+            placement_checked: Instant::now(),
         }
     }
 
@@ -1833,6 +1843,29 @@ impl DriverBuddyApp {
     }
 }
 
+impl DriverBuddyApp {
+    /// Finds the window once, then puts it back where it was last time (monitor, size, maximized).
+    fn remember_window(&mut self, frame: &eframe::Frame) {
+        if !self.remember_window {
+            return;
+        }
+        if self.hwnd.is_none() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = frame.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    self.hwnd = Some(w.hwnd.get());
+                }
+            }
+        }
+        if let (false, Some(hwnd)) = (self.placement_restored, self.hwnd) {
+            self.placement_restored = true;
+            if let Some(p) = self.settings.window.filter(crate::window::sane) {
+                crate::window::set(hwnd, &p);
+            }
+        }
+    }
+}
+
 impl eframe::App for DriverBuddyApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
@@ -1857,11 +1890,22 @@ impl eframe::App for DriverBuddyApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close.show();
         }
+        // Note where the window is now and then, so it reopens there (a write only when it moved).
+        if self.remember_window && self.placement_checked.elapsed() > Duration::from_secs(2) {
+            self.placement_checked = Instant::now();
+            if let Some(p) = self.hwnd.and_then(crate::window::get) {
+                if self.settings.window != Some(p) {
+                    self.settings.window = Some(p);
+                    self.settings.save();
+                }
+            }
+        }
         // Keeps the mascot and the progress bar moving.
         ctx.request_repaint_after(Duration::from_millis(33));
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.remember_window(frame);
         let t = self.started.elapsed().as_secs_f64();
         let ctx = ui.ctx().clone();
         egui::CentralPanel::default()

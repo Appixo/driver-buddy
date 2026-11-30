@@ -836,6 +836,7 @@ dependencies = [
  "chrono",
  "eframe",
  "image",
+ "raw-window-handle",
  "roxmltree",
  "serde",
  "serde_json",

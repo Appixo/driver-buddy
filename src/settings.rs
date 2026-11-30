@@ -12,6 +12,9 @@ pub struct Settings {
     /// The user said "Not now" to installing Driver Buddy on this PC.
     #[serde(default)]
     pub install_prompt_dismissed: bool,
+    /// Where the window was last time (monitor, size, maximized), so it reopens there.
+    #[serde(default)]
+    pub window: Option<crate::window::Placement>,
 }
 
 fn path() -> std::path::PathBuf {
