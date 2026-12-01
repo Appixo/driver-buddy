@@ -60,13 +60,23 @@ mod win {
 #[cfg(windows)]
 pub fn get(hwnd: isize) -> Option<Placement> {
     use win::*;
-    let mut wp = WindowPlacement { length: std::mem::size_of::<WindowPlacement>() as u32, ..Default::default() };
+    let mut wp = WindowPlacement {
+        length: std::mem::size_of::<WindowPlacement>() as u32,
+        ..Default::default()
+    };
     if unsafe { GetWindowPlacement(hwnd, &mut wp) } == 0 {
         return None;
     }
     let r = wp.normal_position;
-    let maximized = wp.show_cmd == SW_SHOWMAXIMIZED || (wp.show_cmd == SW_SHOWMINIMIZED && wp.flags & WPF_RESTORETOMAXIMIZED != 0);
-    let p = Placement { left: r.left, top: r.top, right: r.right, bottom: r.bottom, maximized };
+    let maximized = wp.show_cmd == SW_SHOWMAXIMIZED
+        || (wp.show_cmd == SW_SHOWMINIMIZED && wp.flags & WPF_RESTORETOMAXIMIZED != 0);
+    let p = Placement {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        maximized,
+    };
     sane(&p).then_some(p)
 }
 
@@ -80,8 +90,17 @@ pub fn set(hwnd: isize, p: &Placement) {
     let wp = WindowPlacement {
         length: std::mem::size_of::<WindowPlacement>() as u32,
         flags: 0,
-        show_cmd: if p.maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL },
-        normal_position: RectI { left: p.left, top: p.top, right: p.right, bottom: p.bottom },
+        show_cmd: if p.maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNORMAL
+        },
+        normal_position: RectI {
+            left: p.left,
+            top: p.top,
+            right: p.right,
+            bottom: p.bottom,
+        },
         ..Default::default()
     };
     unsafe { SetWindowPlacement(hwnd, &wp) };
@@ -98,7 +117,10 @@ pub fn set(_hwnd: isize, _p: &Placement) {}
 /// Ignores nonsense such as a 0x0 window or the off-screen spot Windows parks minimized windows at.
 pub fn sane(p: &Placement) -> bool {
     let (w, h) = (p.right - p.left, p.bottom - p.top);
-    (300..=20_000).contains(&w) && (300..=20_000).contains(&h) && p.left > -20_000 && p.top > -20_000
+    (300..=20_000).contains(&w)
+        && (300..=20_000).contains(&h)
+        && p.left > -20_000
+        && p.top > -20_000
 }
 
 #[cfg(test)]
@@ -107,9 +129,27 @@ mod tests {
 
     #[test]
     fn rejects_broken_sizes() {
-        let ok = Placement { left: 2000, top: -400, right: 3080, bottom: 1500, maximized: false }; // portrait monitor to the right
+        let ok = Placement {
+            left: 2000,
+            top: -400,
+            right: 3080,
+            bottom: 1500,
+            maximized: false,
+        }; // portrait monitor to the right
         assert!(sane(&ok));
-        assert!(!sane(&Placement { left: -32000, top: -32000, right: -31840, bottom: -31972, maximized: false }));
-        assert!(!sane(&Placement { left: 0, top: 0, right: 80, bottom: 103, maximized: false }));
+        assert!(!sane(&Placement {
+            left: -32000,
+            top: -32000,
+            right: -31840,
+            bottom: -31972,
+            maximized: false
+        }));
+        assert!(!sane(&Placement {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 103,
+            maximized: false
+        }));
     }
 }

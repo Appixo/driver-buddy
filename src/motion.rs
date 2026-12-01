@@ -63,6 +63,12 @@ impl Presence {
         }
     }
 
+    /// Still entering or leaving, so the window has to keep drawing frames.
+    pub fn is_animating(&self) -> bool {
+        let elapsed = self.since.map(secs_since).unwrap_or(f32::MAX);
+        self.open && (self.closing || elapsed < ENTER)
+    }
+
     /// Open and not on its way out.
     pub fn is_open(&self) -> bool {
         self.open && !self.closing

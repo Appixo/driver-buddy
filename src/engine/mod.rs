@@ -56,6 +56,9 @@ pub struct ResultRow {
     pub update: String,
     pub ok: bool,
     pub detail: String,
+    /// Not installed yet: the installer needs Windows to restart first.
+    #[serde(default)]
+    pub restart: bool,
 }
 
 /// Messages to the window. The install helper sends the same messages, one JSON object per line.
@@ -74,6 +77,10 @@ pub enum Msg {
         /// Where the bar may creep to while `percent` is None (the end of the current step).
         #[serde(default)]
         ceiling: Option<f32>,
+        /// Roughly how long the current unmeasured step usually takes, in seconds, so the bar
+        /// creeps at a matching pace instead of rushing to the end and waiting there.
+        #[serde(default)]
+        eta: Option<f32>,
     },
     Scanned {
         devices: usize,
@@ -171,6 +178,21 @@ impl Reporter {
             level,
             stage: self.stage,
             ceiling: fraction.is_none().then_some(self.base + self.span),
+            eta: None,
+        });
+    }
+
+    /// A step that can't measure its own progress and usually takes about `expected_secs`.
+    pub fn waiting(&self, text: impl Into<String>, expected_secs: f32) {
+        let text = text.into();
+        system::log_line(&text);
+        (self.sink)(Msg::Progress {
+            percent: None,
+            text,
+            level: Level::Info,
+            stage: self.stage,
+            ceiling: Some(self.base + self.span),
+            eta: Some(expected_secs),
         });
     }
 
@@ -291,7 +313,7 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
         "Windows Update".into(),
     ]);
     rep.step(0.0, 10.0);
-    rep.info("Looking at all your devices...", None);
+    rep.waiting("Looking at all your devices...", 3.0);
     let devices =
         devices::installed_drivers().map_err(|e| format!("Couldn't list devices: {e}"))?;
     rep.report(
@@ -329,7 +351,7 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
     }
 
     rep.step(30.0, 70.0);
-    rep.info("Asking Windows Update (this can take a minute)...", None);
+    rep.waiting("Asking Windows Update (this can take a minute)...", 12.0);
     match search_windows_update(&devices) {
         Ok(found) => {
             rep.report(
@@ -528,7 +550,7 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
     }
     rep.stages(stages);
     rep.step(0.0, 8.0);
-    rep.info("Making a restore point first, just in case...", None);
+    rep.waiting("Making a restore point first, just in case...", 20.0);
     match system::create_restore_point() {
         Ok(detail) => rep.report(detail, Some(1.0), Level::Ok),
         Err(detail) => {
@@ -565,7 +587,7 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
 
     if !job.windows.is_empty() {
         rep.step(base, span);
-        rep.info("Looking up the Windows Update drivers again...", None);
+        rep.waiting("Looking up the Windows Update drivers again...", 12.0);
         let offers = devices::installed_drivers().and_then(|d| search_windows_update(&d));
         match offers {
             Ok(offers) => {
@@ -574,6 +596,7 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
                     match offers.iter().position(|o| o.update_id == w.update_id) {
                         Some(i) => chosen.push(i),
                         None => results.push(ResultRow {
+                            restart: false,
                             update: w.title.clone(),
                             ok: false,
                             detail: "Windows Update no longer offers this driver.".into(),
@@ -606,6 +629,7 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
                                 Level::Error,
                             );
                             results.push(ResultRow {
+                                restart: false,
                                 update: "Windows Update drivers".into(),
                                 ok: false,
                                 detail: e,
@@ -621,6 +645,7 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
                     Level::Error,
                 );
                 results.push(ResultRow {
+                    restart: false,
                     update: "Windows Update drivers".into(),
                     ok: false,
                     detail: e,

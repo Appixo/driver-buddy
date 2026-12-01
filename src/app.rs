@@ -103,6 +103,7 @@ pub struct DriverBuddyApp {
     // that can't measure itself, so it always counts up from 0% to 100%.
     shown_percent: f32,
     ceiling: Option<f32>,
+    eta: Option<f32>,
     creep_from: f32,
     creep_since: Instant,
     last_tick: Instant,
@@ -182,6 +183,7 @@ impl DriverBuddyApp {
             update_found_at: Instant::now(),
             shown_percent: 0.0,
             ceiling: None,
+            eta: None,
             creep_from: 0.0,
             creep_since: Instant::now(),
             last_tick: Instant::now(),
@@ -538,16 +540,19 @@ impl DriverBuddyApp {
                     level,
                     stage,
                     ceiling,
+                    eta,
                 } => {
                     match percent {
                         Some(_) => self.ceiling = None,
                         None => {
-                            // A step that can't measure itself: creep from here toward its end.
-                            if self.ceiling != ceiling {
+                            // A step that can't measure itself: creep from here toward its end,
+                            // at the pace of how long that step usually takes.
+                            if self.ceiling != ceiling || self.eta != eta {
                                 self.creep_from = self.shown_percent;
                                 self.creep_since = Instant::now();
                             }
                             self.ceiling = ceiling;
+                            self.eta = eta;
                         }
                     }
                     self.percent = percent;
@@ -609,26 +614,35 @@ impl DriverBuddyApp {
                         self.bubble = format!("I stopped before changing anything: {why}");
                         continue;
                     }
-                    let failed = results.iter().filter(|r| !r.ok).count();
+                    let installed = results.iter().filter(|r| r.ok).count();
+                    let waiting = results.iter().filter(|r| !r.ok && r.restart).count();
+                    let failed = results.len() - installed - waiting;
                     if failed > 0 {
                         self.set_mood(Mood::Sad);
                         self.shake_at = Some(self.started.elapsed().as_secs_f64()); // failed: a quick shake
                         self.bubble = format!(
-                            "{} of {} updated, but {failed} failed. Show details to see why.",
-                            results.len() - failed,
+                            "{installed} of {} updated, but {failed} failed. Show details to see why.",
                             results.len()
                         );
+                    } else if waiting > 0 {
+                        // Not a failure, not done either: be clear about the one thing left to do.
+                        self.set_mood(Mood::Idle);
+                        self.bubble = "Almost there! The installer needs a restart to finish. Restart now, and if the update is still listed afterwards, press Update all once more.".into();
                     } else {
                         self.set_mood(Mood::Happy);
                         self.hop_at = Some(self.started.elapsed().as_secs_f64()); // done: a little hop to confirm it
                         self.bubble = format!("Done! {} driver(s) updated.", results.len());
                     }
-                    if reboot_needed {
+                    if waiting > 0 {
+                        self.restart_offered = true;
+                    } else if reboot_needed {
                         self.restart_offered = true;
                         self.bubble.push_str(" Windows needs a restart to finish. Restart now, or later when it suits you.");
                     }
                     self.rows.clear();
-                    self.empty_text = if self.restart_offered {
+                    self.empty_text = if waiting > 0 {
+                        "Restart to finish installing.".into()
+                    } else if self.restart_offered && failed == 0 {
                         "Everything's installed. Restart when it suits you.".into()
                     } else {
                         "Press Scan again to check for more.".into()
@@ -663,6 +677,65 @@ impl DriverBuddyApp {
             }
         }
         self.mood
+    }
+
+    /// True while something on screen is moving and needs every frame: a scan or install, the bar
+    /// catching up, a hop, shake or crossfade, rows arriving, the step checks and rings, the badge
+    /// appearing, or a dialog or the menu opening or closing. (Hover and checkbox fades ask egui for
+    /// their own frames.)
+    fn animating(&self) -> bool {
+        let t = self.started.elapsed().as_secs_f64();
+        let recent = |at: Instant, secs: f32| motion::secs_since(at) < secs;
+        let within = |at: Option<f64>, secs: f64| at.is_some_and(|s| t - s < secs);
+        let progress_target = match (self.percent, self.ceiling) {
+            (Some(p), _) => p,
+            (None, Some(_)) => f32::MAX, // creeping toward the step's end
+            (None, None) => self.shown_percent,
+        };
+        self.busy
+            || (progress_target - self.shown_percent).abs() > 0.05
+            || within(self.hop_at, 0.8)
+            || within(self.shake_at, 0.5)
+            || recent(self.mood_changed, 0.2)
+            || recent(self.bubble_changed, motion::ENTER + 0.05)
+            || recent(
+                self.rows_shown_at,
+                motion::ENTER + motion::STAGGER * self.rows.len() as f32 + 0.05,
+            )
+            || recent(self.stage_changed, 1.2)
+            || recent(self.update_found_at, 1.0)
+            || recent(self.menu_opened, 0.25)
+            || self.update_dialog.is_animating()
+            || self.about_dialog.is_animating()
+            || self.uninstall_pres.is_animating()
+            || self.confirm_close.is_animating()
+            || self.update_progress.is_some()
+    }
+
+    /// Full frame rate (the monitor's, usually 60 Hz) only while something moves. Idle and in front:
+    /// 20 frames a second for the mascot's slow breathing and blinks. In the background or minimized:
+    /// no frames at all, just one wake-up for the next update check. Clicks, keys and the worker
+    /// wake the window up by themselves.
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        let (minimized, focused) = ctx.input(|i| {
+            (
+                i.viewport().minimized.unwrap_or(false),
+                i.viewport().focused.unwrap_or(true),
+            )
+        });
+        if minimized {
+            ctx.request_repaint_after(
+                UPDATE_CHECK_EVERY.saturating_sub(self.last_update_check.elapsed()),
+            );
+        } else if self.animating() {
+            ctx.request_repaint();
+        } else if focused {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            ctx.request_repaint_after(
+                UPDATE_CHECK_EVERY.saturating_sub(self.last_update_check.elapsed()),
+            );
+        }
     }
 
     /// The mascot's vertical offset at time `t` (seconds since start): its gentle bob plus any hop.
@@ -847,6 +920,15 @@ impl DriverBuddyApp {
         }
         ui.horizontal(|ui| {
             ui.label(RichText::new(&self.step_text).size(13.0).color(TEXT));
+            // A running timer on long, silent steps, so it's clear they're still going.
+            let waited = motion::secs_since(self.creep_since) as u64;
+            if self.busy && self.percent.is_none() && waited >= 8 {
+                ui.label(
+                    RichText::new(format!("({}:{:02})", waited / 60, waited % 60))
+                        .size(13.0)
+                        .color(FAINT),
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{:.0}%", self.shown_percent.floor()))
@@ -870,7 +952,9 @@ impl DriverBuddyApp {
             (Some(p), _) => p,
             (None, Some(end)) => {
                 let t = motion::secs_since(self.creep_since);
-                self.creep_from + (end - self.creep_from) * 0.95 * (1.0 - (-t / 7.0).exp())
+                // About 80% of the way at the expected time, then ever slower, never quite there.
+                let tau = self.eta.unwrap_or(10.0).max(1.0) / 1.9;
+                self.creep_from + (end - self.creep_from) * 0.95 * (1.0 - (-t / tau).exp())
             }
             (None, None) => self.shown_percent,
         };
@@ -1900,8 +1984,7 @@ impl eframe::App for DriverBuddyApp {
                 }
             }
         }
-        // Keeps the mascot and the progress bar moving.
-        ctx.request_repaint_after(Duration::from_millis(33));
+        self.schedule_repaint(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

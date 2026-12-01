@@ -216,17 +216,32 @@ fn require_nvidia_signature(path: &Path) -> Result<(), String> {
 pub fn install(u: &NvidiaUpdate, rep: &Reporter) -> ResultRow {
     let label = format!("{} {} -> {}", u.device, u.installed, u.latest);
     match try_install(u, rep) {
-        Ok((ok, detail)) => ResultRow {
+        Ok(Outcome::Installed(detail)) => ResultRow {
             update: label,
-            ok,
+            ok: true,
             detail,
+            restart: false,
         },
-        Err(detail) => ResultRow {
+        Ok(Outcome::NeedsRestart(detail)) => ResultRow {
             update: label,
             ok: false,
             detail,
+            restart: true,
+        },
+        Ok(Outcome::Failed(detail)) | Err(detail) => ResultRow {
+            update: label,
+            ok: false,
+            detail,
+            restart: false,
         },
     }
+}
+
+enum Outcome {
+    Installed(String),
+    /// NVIDIA's installer did part of the work and needs Windows to restart before it can finish.
+    NeedsRestart(String),
+    Failed(String),
 }
 
 /// The job file comes from a folder the normal user can write, so only accept NVIDIA's own download servers.
@@ -239,7 +254,7 @@ fn is_nvidia_download(url: &str) -> bool {
         })
 }
 
-fn try_install(u: &NvidiaUpdate, rep: &Reporter) -> Result<(bool, String), String> {
+fn try_install(u: &NvidiaUpdate, rep: &Reporter) -> Result<Outcome, String> {
     if !is_nvidia_download(&u.url) {
         return Err(format!(
             "Refusing a download link that isn't on nvidia.com: {}",
@@ -271,7 +286,7 @@ fn try_install(u: &NvidiaUpdate, rep: &Reporter) -> Result<(bool, String), Strin
     let _ = fs::remove_dir_all(&extract);
     let setup = match seven_zip() {
         Some(sz) => {
-            rep.info("Unpacking the NVIDIA package...", None);
+            rep.waiting("Unpacking the NVIDIA package...", 12.0);
             let status = Command::new(sz)
                 .arg("x")
                 .arg(&pkg)
@@ -295,14 +310,25 @@ fn try_install(u: &NvidiaUpdate, rep: &Reporter) -> Result<(bool, String), Strin
 
     // A normal install keeps NVIDIA settings. Only when that doesn't take, retry as a clean
     // install, which resets them but clears whatever blocked the first attempt.
-    rep.info(
+    // NVIDIA's installer takes a few minutes (621.47 took 4 min 23 s on an RTX 3080) and reports
+    // nothing while it works.
+    rep.waiting(
         format!(
             "Installing NVIDIA {}. The screen may flicker; this takes a few minutes...",
             u.latest
         ),
-        None,
+        240.0,
     );
     let (mut code, mut now) = run_setup(&setup, false, u)?;
+    // Exit code 1 (or a restart Windows now wants) means NVIDIA's installer did part of the job,
+    // like removing old components, and has to continue after a restart. Retrying right away
+    // can't work then: a clean install started with that restart pending failed within seconds.
+    if now != u.latest && (code == 1 || system::reboot_pending()) {
+        let _ = fs::remove_dir_all(&extract);
+        return Ok(Outcome::NeedsRestart(format!(
+            "NVIDIA's installer needs Windows to restart before it can finish (setup exit {code}). Restart your PC; if this update is still listed afterwards, press Update all once more."
+        )));
+    }
     let mut clean_retry = false;
     if now != u.latest {
         clean_retry = true;
@@ -326,19 +352,15 @@ fn try_install(u: &NvidiaUpdate, rep: &Reporter) -> Result<(bool, String), Strin
     if now == u.latest {
         // Done with the ~1 GB package; on failure it stays so a retry doesn't download it again.
         let _ = fs::remove_dir_all(&dir);
-        Ok((
-            true,
-            format!("Installed ({how}); the GPU now reports {now}."),
-        ))
+        Ok(Outcome::Installed(format!(
+            "Installed ({how}); the GPU now reports {now}."
+        )))
     } else {
-        Ok((
-            false,
-            format!(
-                "Setup exit {code} (0x{:08X}), also with a clean install; the GPU still reports {now}. You can run the package by hand: {}",
-                code as u32,
-                pkg.display()
-            ),
-        ))
+        Ok(Outcome::Failed(format!(
+            "Setup exit {code} (0x{:08X}), also with a clean install; the GPU still reports {now}. You can run the package by hand: {}",
+            code as u32,
+            pkg.display()
+        )))
     }
 }
 

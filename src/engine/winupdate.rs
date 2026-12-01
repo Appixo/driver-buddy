@@ -102,7 +102,7 @@ unsafe fn install_inner(
         let mut queued = Vec::new();
         for item in items {
             if item.update.EulaAccepted()?.0 == 0 {
-                results.push(ResultRow {
+                results.push(ResultRow { restart: false,
                     update: item.title.clone(),
                     ok: false,
                     detail: "Needs a license agreement accepted; install it from Windows Update yourself.".into(),
@@ -141,6 +141,7 @@ unsafe fn install_inner(
             let ok = code == 2 || code == 3;
             reboot |= r.RebootRequired()?.0 != 0;
             results.push(ResultRow {
+                restart: false,
                 update: title,
                 ok,
                 detail: if ok {

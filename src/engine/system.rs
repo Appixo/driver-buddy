@@ -119,7 +119,14 @@ pub fn create_restore_point() -> Result<String, String> {
     }
     let wmi = WMIConnection::with_namespace_path("ROOT\\default").map_err(|e| e.to_string())?;
     let list = |wmi: &WMIConnection| wmi.query::<SystemRestore>().unwrap_or_default();
-    let before = list(&wmi).len();
+    let before_list = list(&wmi);
+    let before = before_list.len();
+    // Windows makes at most one restore point per 24 hours. With a recent one, the new one is
+    // likely skipped, so don't wait long for it.
+    let recent_exists = before_list
+        .iter()
+        .filter_map(|r| parse_wmi_time(&r.CreationTime))
+        .any(|when| Local::now() - when < chrono::Duration::hours(24));
 
     let out: ReturnValueOut = wmi
         .exec_class_method::<SystemRestore, _>(
@@ -138,10 +145,24 @@ pub fn create_restore_point() -> Result<String, String> {
         ));
     }
 
-    let after = list(&wmi);
-    if after.len() > before {
-        return Ok("Restore point created.".into());
-    }
+    // The new point can show up in the list a few seconds after the call returns: give it time
+    // before concluding it wasn't made (checking right away once stopped an update for nothing).
+    let wait = if recent_exists {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(30)
+    };
+    let deadline = std::time::Instant::now() + wait;
+    let after = loop {
+        let after = list(&wmi);
+        if after.len() > before {
+            return Ok("Restore point created.".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            break after;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
     // Windows makes at most one restore point per 24 hours and silently skips the rest.
     if let Some(latest) = after.iter().max_by_key(|r| r.SequenceNumber) {
         if let Some(when) = parse_wmi_time(&latest.CreationTime) {
