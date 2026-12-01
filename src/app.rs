@@ -91,6 +91,8 @@ pub struct DriverBuddyApp {
     stage_changed: Instant,
     /// When the current update list appeared, for its staggered entrance.
     rows_shown_at: Instant,
+    /// When each row in the list starts its entrance (rows arrive live during a scan).
+    row_times: Vec<Instant>,
     menu_opened: Instant,
     // Mascot motion: when it last hopped or shook (seconds since start), and the mood it fades from.
     hop_at: Option<f64>,
@@ -178,6 +180,7 @@ impl DriverBuddyApp {
             stage: None,
             stage_changed: Instant::now(),
             rows_shown_at: Instant::now(),
+            row_times: Vec::new(),
             menu_opened: Instant::now(),
             hop_at: None,
             shake_at: None,
@@ -308,6 +311,18 @@ impl DriverBuddyApp {
                 app.update = Some(updater::Release::demo(&next_version, notes));
                 app.update_dialog.show();
             }
+            DemoScene::Scanning => {
+                // Mid-scan: NVIDIA's answer is in, Windows Update is still searching.
+                app.scanned_once = true;
+                app.busy = true;
+                app.mood = Mood::Working;
+                app.rows = rows.into_iter().take(1).collect();
+                app.stages = scan_stages;
+                app.stage = Some(2);
+                app.percent = Some(52.0);
+                app.step_text = "Asking Windows Update (this can take a minute)...".into();
+                app.bubble = "Found 1 so far. Still checking the rest...".into();
+            }
             DemoScene::Updating => {
                 app.scanned_once = true;
                 app.mood = Mood::Happy;
@@ -328,6 +343,7 @@ impl DriverBuddyApp {
             .checked_sub(Duration::from_secs(30))
             .unwrap_or_else(Instant::now);
         app.rows_shown_at = long_ago;
+        app.row_times = vec![long_ago; app.rows.len()];
         app.bubble_changed = long_ago;
         app.update_found_at = long_ago;
         app.mood_changed = long_ago;
@@ -499,6 +515,7 @@ impl DriverBuddyApp {
         self.busy = true;
         self.set_mood(Mood::Working);
         self.rows.clear();
+        self.row_times.clear();
         self.percent = Some(0.0);
         self.ceiling = None;
         self.shown_percent = 0.0;
@@ -594,14 +611,43 @@ impl DriverBuddyApp {
                     self.step_text = text.clone();
                     self.add_log(level, text);
                 }
+                Msg::Found(batch) => {
+                    // Live results: rows slide in the moment they're found, 30 ms apart.
+                    let now = Instant::now();
+                    for (j, row) in batch.into_iter().enumerate() {
+                        self.rows.push(row);
+                        self.row_times
+                            .push(now + Duration::from_secs_f32(motion::STAGGER * j as f32));
+                    }
+                    self.bubble = format!(
+                        "Found {} so far. Still checking the rest...",
+                        self.rows.len()
+                    );
+                }
                 Msg::Scanned {
                     devices,
                     updates,
                     hints,
                 } => {
                     self.busy = false;
+                    // Rows that already arrived live keep their place and entrance; only new ones animate in.
+                    let now = Instant::now();
+                    let mut times = Vec::with_capacity(updates.len());
+                    let mut fresh = 0u32;
+                    for row in &updates {
+                        let earlier = self
+                            .rows
+                            .iter()
+                            .position(|r| r.device == row.device && r.latest == row.latest)
+                            .map(|i| self.row_times[i]);
+                        times.push(earlier.unwrap_or_else(|| {
+                            fresh += 1;
+                            now + Duration::from_secs_f32(motion::STAGGER * (fresh - 1) as f32)
+                        }));
+                    }
                     self.rows = updates;
-                    self.rows_shown_at = Instant::now();
+                    self.row_times = times;
+                    self.rows_shown_at = now;
                     self.hints = hints;
                     if self.rows.is_empty() {
                         self.set_mood(Mood::Happy);
@@ -669,6 +715,7 @@ impl DriverBuddyApp {
                         self.bubble.push_str(" Windows needs a restart to finish. Restart now, or later when it suits you.");
                     }
                     self.rows.clear();
+                    self.row_times.clear();
                     self.empty_text = if waiting > 0 {
                         "Restart to finish installing.".into()
                     } else if self.restart_offered && failed == 0 {
@@ -727,10 +774,11 @@ impl DriverBuddyApp {
             || within(self.shake_at, 0.5)
             || recent(self.mood_changed, 0.2)
             || recent(self.bubble_changed, motion::ENTER + 0.05)
-            || recent(
-                self.rows_shown_at,
-                motion::ENTER + motion::STAGGER * self.rows.len() as f32 + 0.05,
-            )
+            || recent(self.rows_shown_at, motion::ENTER + 0.05)
+            // Rows still sliding in (a row's time can lie slightly ahead, within its batch).
+            || self.row_times.iter().any(|t| {
+                Instant::now().saturating_duration_since(*t).as_secs_f32() < motion::ENTER + 0.05
+            })
             || recent(self.stage_changed, 1.2)
             || recent(self.update_found_at, 1.0)
             || recent(self.menu_opened, 0.25)
@@ -1054,13 +1102,17 @@ impl DriverBuddyApp {
                         });
                         ui.add_space(6.0);
 
-                        let since = motion::secs_since(self.rows_shown_at);
+                        let now = Instant::now();
                         let ctx = ui.ctx().clone();
+                        let row_times = self.row_times.clone();
                         for (i, row) in self.rows.iter_mut().enumerate() {
-                            // Rows enter one after another: fade in while rising 6 px.
-                            let appear = motion::ease_out(
-                                (since - i as f32 * motion::STAGGER) / motion::ENTER,
-                            );
+                            // Each row enters when it arrives (staggered within a batch): fade in
+                            // while rising 6 px.
+                            let since = row_times
+                                .get(i)
+                                .map(|t| now.saturating_duration_since(*t).as_secs_f32())
+                                .unwrap_or(f32::MAX);
+                            let appear = motion::ease_out(since / motion::ENTER);
                             let rise = (6.0 * (1.0 - appear)).round() as i8;
                             let check_t = ctx.animate_bool_with_time(
                                 ui.scope_id().with(("check", i)),
@@ -2138,16 +2190,18 @@ pub enum DemoScene {
     Done,
     UpdatePopup,
     Updating,
+    Scanning,
 }
 
 impl DemoScene {
-    pub const ALL: [(&'static str, DemoScene); 6] = [
+    pub const ALL: [(&'static str, DemoScene); 7] = [
         ("welcome", DemoScene::Welcome),
         ("updates", DemoScene::Updates),
         ("installing", DemoScene::Installing),
         ("done", DemoScene::Done),
         ("update-popup", DemoScene::UpdatePopup),
         ("updating", DemoScene::Updating),
+        ("scanning", DemoScene::Scanning),
     ];
 
     pub fn from_name(name: &str) -> Option<DemoScene> {

@@ -82,6 +82,8 @@ pub enum Msg {
         #[serde(default)]
         eta: Option<f32>,
     },
+    /// Updates found so far during a scan, to show right away. `Scanned` follows with the full list.
+    Found(Vec<UpdateRow>),
     Scanned {
         devices: usize,
         updates: Vec<UpdateRow>,
@@ -208,7 +210,7 @@ impl Reporter {
 /// One found update and what is needed to install it.
 enum Update {
     Nvidia(nvidia::NvidiaUpdate),
-    Windows(winupdate::WuUpdate),
+    Windows(winupdate::WuOffer),
 }
 
 impl Update {
@@ -312,7 +314,19 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
         "NVIDIA".into(),
         "Windows Update".into(),
     ]);
-    rep.step(0.0, 10.0);
+    // The Windows Update search is the slow part (about 10 seconds) and needs nothing else, so it
+    // starts right away on its own thread while devices are listed and NVIDIA is asked.
+    // First what Windows already found in its own last check (about a second, no internet), as a
+    // head start; then the full online search, which confirms the list.
+    let wu_started = std::time::Instant::now();
+    let (wu_tx, wu_rx) = channel::<Result<Vec<winupdate::WuOffer>, String>>();
+    thread::spawn(move || {
+        system::init_com();
+        let _ = wu_tx.send(winupdate::cached_offers());
+        let _ = wu_tx.send(winupdate::search_offers());
+    });
+
+    rep.step(0.0, 15.0);
     rep.waiting("Looking at all your devices...", 3.0);
     let devices =
         devices::installed_drivers().map_err(|e| format!("Couldn't list devices: {e}"))?;
@@ -324,7 +338,7 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
 
     let mut updates = Vec::new();
 
-    rep.step(10.0, 20.0);
+    rep.step(15.0, 15.0);
     let gpus: Vec<_> = devices.iter().filter(|d| nvidia::matches(d)).collect();
     for (i, dev) in gpus.iter().enumerate() {
         let done = (i + 1) as f32 / gpus.len() as f32;
@@ -339,7 +353,10 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
                     Some(done),
                     Level::Warn,
                 );
-                updates.push(Update::Nvidia(u));
+                let update = Update::Nvidia(u);
+                // Live: show it in the list now, without waiting for Windows Update.
+                rep.send(Msg::Found(vec![update.row()]));
+                updates.push(update);
             }
             Ok(None) => rep.report(format!("{}: up to date", dev.name), Some(done), Level::Ok),
             Err(e) => rep.report(
@@ -351,15 +368,57 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
     }
 
     rep.step(30.0, 70.0);
-    rep.waiting("Asking Windows Update (this can take a minute)...", 12.0);
-    match search_windows_update(&devices) {
-        Ok(found) => {
+    let to_updates = |offers: Vec<winupdate::WuOffer>| -> Vec<Update> {
+        offers
+            .into_iter()
+            .filter(|o| !covered_by_nvidia_check(o))
+            .map(|mut o| {
+                o.match_device(&devices);
+                Update::Windows(o)
+            })
+            .collect()
+    };
+    // Head start: show what Windows already knows right away.
+    let mut shown: Vec<String> = Vec::new();
+    if let Ok(Ok(cached)) = wu_rx.recv() {
+        let early = to_updates(cached);
+        if !early.is_empty() {
+            rep.report(
+                format!(
+                    "Windows' last check found {}; confirming online...",
+                    early.len()
+                ),
+                None,
+                Level::Info,
+            );
+            shown = early.iter().filter_map(update_id).collect();
+            rep.send(Msg::Found(early.iter().map(Update::row).collect()));
+        }
+    }
+    // It has been searching since the start; expect only the rest of its usual ~12 seconds.
+    let left = (12.0 - wu_started.elapsed().as_secs_f32()).max(2.0);
+    rep.waiting("Asking Windows Update (this can take a minute)...", left);
+    let offers = wu_rx
+        .recv()
+        .unwrap_or_else(|_| Err("the Windows Update search stopped unexpectedly".into()));
+    match offers {
+        Ok(offers) => {
+            let found = to_updates(offers);
             rep.report(
                 format!("Windows Update offers {} driver update(s).", found.len()),
                 Some(1.0),
                 Level::Ok,
             );
-            updates.extend(found.into_iter().map(Update::Windows));
+            // Only what the head start didn't show yet; Scanned has the final list.
+            let new: Vec<UpdateRow> = found
+                .iter()
+                .filter(|u| update_id(u).is_none_or(|id| !shown.contains(&id)))
+                .map(Update::row)
+                .collect();
+            if !new.is_empty() {
+                rep.send(Msg::Found(new));
+            }
+            updates.extend(found);
         }
         Err(e) => rep.report(
             format!("Windows Update search failed: {e}"),
@@ -367,7 +426,6 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
             Level::Error,
         ),
     }
-
     // AMD and Intel graphics with no update offered here: point to the vendor's own driver page.
     let hints = devices
         .iter()
@@ -405,16 +463,26 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
     Ok((devices.len(), updates, hints))
 }
 
-/// Windows Update driver offers, minus NVIDIA graphics: the NVIDIA check covers those.
+/// The Windows Update ID of an update, to recognize the same offer from the cached and online search.
+fn update_id(u: &Update) -> Option<String> {
+    match u {
+        Update::Windows(o) => Some(o.update_id.clone()),
+        Update::Nvidia(_) => None,
+    }
+}
+
+/// NVIDIA graphics drivers come from the NVIDIA check; skip Windows Update's copy of them.
+fn covered_by_nvidia_check(o: &winupdate::WuOffer) -> bool {
+    o.class.eq_ignore_ascii_case("Display") && o.vendor.to_lowercase().contains("nvidia")
+}
+
+/// Windows Update driver offers with what's needed to install them (for the install helper).
 fn search_windows_update(devices: &[devices::Device]) -> Result<Vec<winupdate::WuUpdate>, String> {
     Ok(winupdate::search(devices)?
         .into_iter()
-        .filter(|u| {
-            !(u.class.eq_ignore_ascii_case("Display") && u.vendor.to_lowercase().contains("nvidia"))
-        })
+        .filter(|u| !covered_by_nvidia_check(&u.offer))
         .collect())
 }
-
 // ------------------------------------------------------------------ window side of installing
 
 /// Starts the elevated helper for `job` and relays its progress until it finishes.
@@ -593,7 +661,7 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
             Ok(offers) => {
                 let mut chosen = Vec::new();
                 for w in &job.windows {
-                    match offers.iter().position(|o| o.update_id == w.update_id) {
+                    match offers.iter().position(|o| o.offer.update_id == w.update_id) {
                         Some(i) => chosen.push(i),
                         None => results.push(ResultRow {
                             restart: false,
