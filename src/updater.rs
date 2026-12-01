@@ -108,9 +108,20 @@ fn sibling(name: &str) -> Result<PathBuf, String> {
     Ok(exe.with_file_name(name))
 }
 
+/// Where a self-update is, for the update dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// 0.0..=1.0 of the download.
+    Downloading(f32),
+    /// Comparing the download with its published checksum.
+    Checking,
+    /// Putting the new version in place of this one.
+    Installing,
+}
+
 /// Downloads and verifies the release, then swaps it in place of the running exe.
-/// `progress` gets 0.0..=1.0 while downloading. Returns the exe to start afterwards.
-pub fn apply(release: &Release, progress: impl Fn(f32)) -> Result<PathBuf, String> {
+/// `progress` hears about each step. Returns the exe to start afterwards.
+pub fn apply(release: &Release, progress: impl Fn(Step)) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = sibling("DriverBuddy.update.exe")?;
     let old = sibling("DriverBuddy.old.exe")?;
@@ -152,11 +163,12 @@ pub fn apply(release: &Release, progress: impl Fn(f32)) -> Result<PathBuf, Strin
         hasher.update(&buf[..n]);
         done += n as f64;
         if total > 0.0 {
-            progress((done / total) as f32);
+            progress(Step::Downloading((done / total) as f32));
         }
     }
     drop(file);
 
+    progress(Step::Checking);
     let actual: String = hasher
         .finalize()
         .iter()
@@ -167,6 +179,7 @@ pub fn apply(release: &Release, progress: impl Fn(f32)) -> Result<PathBuf, Strin
         return Err("The downloaded update didn't match its checksum, so it wasn't used.".into());
     }
 
+    progress(Step::Installing);
     // Windows lets a running exe be renamed, not overwritten: move it aside, put the new one in its place.
     let _ = fs::remove_file(&old);
     fs::rename(&exe, &old).map_err(|e| format!("Couldn't replace Driver Buddy: {e}"))?;

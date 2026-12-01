@@ -26,7 +26,7 @@ enum UpdateEvent {
         result: Result<Option<Release>, String>,
         manual: bool,
     },
-    Progress(f32),
+    Step(updater::Step),
     Applied(Result<PathBuf, String>),
 }
 
@@ -72,7 +72,11 @@ pub struct DriverBuddyApp {
     update_rx: Receiver<UpdateEvent>,
     update: Option<Release>,
     update_dialog: Presence,
-    update_progress: Option<f32>,
+    /// Where a running self-update is; None while not updating.
+    update_step: Option<updater::Step>,
+    update_step_changed: Instant,
+    /// Installed: when, and the new exe to start after a short "restarting" moment.
+    update_done: Option<(Instant, PathBuf)>,
     update_error: Option<String>,
     checking_update: bool,
     last_update_check: Instant,
@@ -161,7 +165,9 @@ impl DriverBuddyApp {
             update_rx,
             update: None,
             update_dialog: Presence::default(),
-            update_progress: None,
+            update_step: None,
+            update_step_changed: Instant::now(),
+            update_done: None,
             update_error: None,
             checking_update: false,
             last_update_check: Instant::now(),
@@ -302,6 +308,19 @@ impl DriverBuddyApp {
                 app.update = Some(updater::Release::demo(&next_version, notes));
                 app.update_dialog.show();
             }
+            DemoScene::Updating => {
+                app.scanned_once = true;
+                app.mood = Mood::Happy;
+                app.stages = scan_stages;
+                app.stage = Some(3);
+                app.percent = Some(100.0);
+                app.step_text = "Scan finished: 0 update(s) found.".into();
+                app.bubble = "All 242 devices are up to date. Nothing for you to do!".into();
+                app.empty_text = "Nothing to update.".into();
+                app.update = Some(updater::Release::demo(&next_version, notes));
+                app.update_step = Some(updater::Step::Installing);
+                app.update_dialog.show();
+            }
         }
         app.shown_percent = app.percent.unwrap_or(0.0);
         // Screenshots show everything fully arrived.
@@ -344,14 +363,15 @@ impl DriverBuddyApp {
             return;
         };
         self.update_error = None;
-        self.update_progress = Some(0.0);
+        self.update_step = Some(updater::Step::Downloading(0.0));
+        self.update_step_changed = Instant::now();
         let tx = self.update_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let progress_tx = tx.clone();
             let progress_ctx = ctx.clone();
             let result = updater::apply(&release, move |f| {
-                let _ = progress_tx.send(UpdateEvent::Progress(f));
+                let _ = progress_tx.send(UpdateEvent::Step(f));
                 progress_ctx.request_repaint();
             });
             let _ = tx.send(UpdateEvent::Applied(result));
@@ -359,7 +379,7 @@ impl DriverBuddyApp {
         });
     }
 
-    fn receive_update_events(&mut self, ctx: &egui::Context) {
+    fn receive_update_events(&mut self) {
         while let Ok(event) = self.update_rx.try_recv() {
             match event {
                 UpdateEvent::Checked { result, manual } => {
@@ -390,15 +410,24 @@ impl DriverBuddyApp {
                         Err(e) => self.add_log(Level::Warn, format!("Update check failed: {e}")),
                     }
                 }
-                UpdateEvent::Progress(f) => self.update_progress = Some(f),
+                UpdateEvent::Step(step) => {
+                    if std::mem::discriminant(&step)
+                        != self
+                            .update_step
+                            .map(|s| std::mem::discriminant(&s))
+                            .unwrap_or(std::mem::discriminant(&step))
+                    {
+                        self.update_step_changed = Instant::now();
+                    }
+                    self.update_step = Some(step);
+                }
                 UpdateEvent::Applied(Ok(exe)) => {
-                    // Start the new version and close this one.
-                    let _ = Command::new(exe).arg("--wait").spawn();
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    // Installed. Show that for a moment, then start the new version (see logic()).
+                    self.update_step_changed = Instant::now();
+                    self.update_done = Some((Instant::now(), exe));
                 }
                 UpdateEvent::Applied(Err(e)) => {
-                    self.update_progress = None;
+                    self.update_step = None;
                     self.update_error = Some(e);
                 }
             }
@@ -709,7 +738,7 @@ impl DriverBuddyApp {
             || self.about_dialog.is_animating()
             || self.uninstall_pres.is_animating()
             || self.confirm_close.is_animating()
-            || self.update_progress.is_some()
+            || self.update_step.is_some()
     }
 
     /// Full frame rate (the monitor's, usually 60 Hz) only while something moves. Idle and in front:
@@ -1493,27 +1522,55 @@ impl DriverBuddyApp {
         if self.setup.is_some() {
             return;
         }
-        let downloading = self.update_progress;
+        let downloading = self.update_step;
+        let done = self.update_done.is_some();
+        let step_changed = motion::secs_since(self.update_step_changed);
         let (update_error, busy) = (self.update_error.clone(), self.busy);
         let shown = animated_modal(ctx, "update-dialog", &mut self.update_dialog, 400.0, |ui| {
             let mut action = None;
-            if let Some(p) = downloading {
+            if let Some(step) = downloading {
                 ui.label(
                     RichText::new("Updating Driver Buddy")
                         .font(FontId::new(19.0, bold()))
                         .color(TITLE),
                 );
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Downloading version {}... {:.0}%",
-                        release.version,
-                        p * 100.0
-                    ))
-                    .color(TEXT),
-                );
-                ui.add_space(8.0);
-                bar(ui, p * 100.0, true, ui.input(|i| i.time));
+                ui.add_space(12.0);
+                // The same step indicator as a scan: Download, Check, Install, then all done.
+                let (current, percent, text) = match (done, step) {
+                    (true, _) => (
+                        3,
+                        100.0,
+                        "Installed! Restarting Driver Buddy...".to_string(),
+                    ),
+                    (false, updater::Step::Downloading(p)) => (
+                        0,
+                        90.0 * p,
+                        format!(
+                            "Downloading version {}... {:.0}%",
+                            release.version,
+                            (p * 100.0).floor()
+                        ),
+                    ),
+                    (false, updater::Step::Checking) => {
+                        (1, 94.0, "Checking the download is genuine...".to_string())
+                    }
+                    (false, updater::Step::Installing) => (
+                        2,
+                        97.0,
+                        format!("Installing version {}...", release.version),
+                    ),
+                };
+                let names = [
+                    "Download".to_string(),
+                    "Check".to_string(),
+                    "Install".to_string(),
+                ];
+                let t = ui.input(|i| i.time);
+                stepper(ui, &names, Some(current), !done, t, step_changed);
+                ui.add_space(12.0);
+                ui.label(RichText::new(text).color(TEXT));
+                ui.add_space(6.0);
+                bar(ui, percent, !done, t);
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("Driver Buddy restarts by itself when it's done.")
@@ -1953,8 +2010,18 @@ impl DriverBuddyApp {
 impl eframe::App for DriverBuddyApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
-        self.receive_update_events(ctx);
+        self.receive_update_events();
         self.tick_progress();
+        // Self-update installed: after a short moment showing "Installed! Restarting", start the
+        // new version and close this one.
+        if let Some((at, exe)) = &self.update_done {
+            if at.elapsed() >= Duration::from_millis(900) {
+                let _ = Command::new(exe).arg("--wait").spawn();
+                self.update_done = None;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         // F5 scans, like refresh in other Windows apps. Not while busy, during setup or under a dialog.
         let dialog_open = self.update_dialog.is_open()
             || self.about_dialog.is_open()
@@ -2070,15 +2137,17 @@ pub enum DemoScene {
     Installing,
     Done,
     UpdatePopup,
+    Updating,
 }
 
 impl DemoScene {
-    pub const ALL: [(&'static str, DemoScene); 5] = [
+    pub const ALL: [(&'static str, DemoScene); 6] = [
         ("welcome", DemoScene::Welcome),
         ("updates", DemoScene::Updates),
         ("installing", DemoScene::Installing),
         ("done", DemoScene::Done),
         ("update-popup", DemoScene::UpdatePopup),
+        ("updating", DemoScene::Updating),
     ];
 
     pub fn from_name(name: &str) -> Option<DemoScene> {
@@ -2481,6 +2550,12 @@ fn release_notes(ui: &mut egui::Ui, notes: &str) {
         let clean = line.replace("**", "").replace('`', "");
         if let Some(heading) = clean.strip_prefix('#') {
             let heading = heading.trim_start_matches('#').trim();
+            // The dialog already labels this box "What's new"; don't say it twice.
+            if heading.eq_ignore_ascii_case("what's new")
+                || heading.eq_ignore_ascii_case("whats new")
+            {
+                continue;
+            }
             ui.label(RichText::new(heading).size(13.0).color(TITLE).strong());
         } else if let Some(item) = clean
             .strip_prefix("* ")
