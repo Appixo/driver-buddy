@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod engine;
+pub mod gem;
 pub mod mascot;
 pub mod motion;
 pub mod settings;

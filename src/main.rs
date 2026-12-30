@@ -4,12 +4,12 @@
 use std::time::Duration;
 
 use driver_buddy::engine::install;
-use driver_buddy::{app, mascot, single_instance};
+use driver_buddy::{app, gem, single_instance};
 use eframe::egui;
 
 fn icon() -> egui::IconData {
     egui::IconData {
-        rgba: mascot::icon_rgba(64),
+        rgba: gem::rgba(64, gem::RED),
         width: 64,
         height: 64,
     }

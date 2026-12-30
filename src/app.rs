@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use eframe::egui::emath::GuiRounding as _;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
     Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
@@ -52,6 +53,14 @@ pub struct DriverBuddyApp {
     bubble: String,
     empty_text: String,
     step_text: String,
+    /// The device being checked right now; shown instead of `step_text` while there is one.
+    now_text: Option<String>,
+    /// When `step_text` last changed, for the timer on long, silent steps.
+    step_since: Instant,
+    /// When the running scan started. None when no scan is running.
+    scan_started: Option<Instant>,
+    /// Seconds the running download still needs.
+    download_left: Option<f32>,
     percent: Option<f32>,
     log: Vec<(Level, String)>,
     last_logged: String,
@@ -74,7 +83,6 @@ pub struct DriverBuddyApp {
     update_dialog: Presence,
     /// Where a running self-update is; None while not updating.
     update_step: Option<updater::Step>,
-    update_step_changed: Instant,
     /// Installed: when, and the new exe to start after a short "restarting" moment.
     update_done: Option<(Instant, PathBuf)>,
     update_error: Option<String>,
@@ -85,10 +93,6 @@ pub struct DriverBuddyApp {
     about_dialog: Presence,
     uninstall_dialog: Option<UninstallStage>,
     uninstall_pres: Presence,
-    /// Named steps of the running (or last) job, and which one is current.
-    stages: Vec<String>,
-    stage: Option<usize>,
-    stage_changed: Instant,
     /// When the current update list appeared, for its staggered entrance.
     rows_shown_at: Instant,
     /// When each row in the list starts its entrance (rows arrive live during a scan).
@@ -149,6 +153,10 @@ impl DriverBuddyApp {
                 .into(),
             empty_text: "Nothing scanned yet.".into(),
             step_text: String::new(),
+            now_text: None,
+            step_since: Instant::now(),
+            scan_started: None,
+            download_left: None,
             percent: Some(0.0),
             log: Vec::new(),
             last_logged: String::new(),
@@ -168,7 +176,6 @@ impl DriverBuddyApp {
             update: None,
             update_dialog: Presence::default(),
             update_step: None,
-            update_step_changed: Instant::now(),
             update_done: None,
             update_error: None,
             checking_update: false,
@@ -176,9 +183,6 @@ impl DriverBuddyApp {
             about_dialog: Presence::default(),
             uninstall_dialog: None,
             uninstall_pres: Presence::default(),
-            stages: Vec::new(),
-            stage: None,
-            stage_changed: Instant::now(),
             rows_shown_at: Instant::now(),
             row_times: Vec::new(),
             menu_opened: Instant::now(),
@@ -240,16 +244,6 @@ impl DriverBuddyApp {
                 "28.7 MB",
             ),
         ];
-        let scan_stages = vec![
-            "Your devices".to_string(),
-            "NVIDIA".into(),
-            "Windows Update".into(),
-        ];
-        let install_stages = vec![
-            "Restore point".to_string(),
-            "NVIDIA driver".into(),
-            "Windows Update".into(),
-        ];
         // The example update is always one minor version ahead of this build.
         let next_version = {
             let mut p = updater::current_version()
@@ -257,7 +251,7 @@ impl DriverBuddyApp {
                 .map(|x| x.parse::<u64>().unwrap_or(0));
             format!("{}.{}.0", p.next().unwrap_or(1), p.next().unwrap_or(0) + 1)
         };
-        let notes = "- Shows the steps of a scan and an install\n- Icons on the main buttons\n- Friendlier install screens";
+        let notes = "- Shows how long a scan usually takes\n- Icons on the main buttons\n- Friendlier install screens";
         match scene {
             DemoScene::Welcome => {
                 app.setup = Some(Setup {
@@ -270,11 +264,9 @@ impl DriverBuddyApp {
             DemoScene::Updates => {
                 app.scanned_once = true;
                 app.rows = rows;
-                app.stages = scan_stages;
-                app.stage = Some(3);
                 app.percent = Some(100.0);
                 app.step_text = "Scan finished: 3 update(s) found.".into();
-                app.bubble = "I checked 242 devices and found 3 updates. Press Update all and I'll take care of it.".into();
+                app.bubble = "I checked 242 devices and found 3 update(s). Press Update all, or untick what you'd rather skip.".into();
                 app.update = Some(updater::Release::demo(&next_version, notes));
             }
             DemoScene::Installing => {
@@ -282,17 +274,14 @@ impl DriverBuddyApp {
                 app.rows = rows;
                 app.busy = true;
                 app.mood = Mood::Working;
-                app.stages = install_stages;
-                app.stage = Some(1);
                 app.percent = Some(46.0);
                 app.step_text = "Downloading NVIDIA 622.07 (480 of 1,042 MB)".into();
+                app.download_left = Some(110.0);
                 app.bubble = "On it! Updating 3 drivers. Feel free to grab a coffee.".into();
             }
             DemoScene::Done => {
                 app.scanned_once = true;
                 app.mood = Mood::Happy;
-                app.stages = install_stages;
-                app.stage = Some(3);
                 app.percent = Some(100.0);
                 app.step_text = "All done.".into();
                 app.bubble = "Done! 3 drivers updated. Windows needs a restart to finish. Restart now, or later when it suits you.".into();
@@ -302,8 +291,6 @@ impl DriverBuddyApp {
             DemoScene::UpdatePopup => {
                 app.scanned_once = true;
                 app.mood = Mood::Happy;
-                app.stages = scan_stages;
-                app.stage = Some(3);
                 app.percent = Some(100.0);
                 app.step_text = "Scan finished: 0 update(s) found.".into();
                 app.bubble = "All 242 devices are up to date. Nothing for you to do!".into();
@@ -317,17 +304,62 @@ impl DriverBuddyApp {
                 app.busy = true;
                 app.mood = Mood::Working;
                 app.rows = rows.into_iter().take(1).collect();
-                app.stages = scan_stages;
-                app.stage = Some(2);
                 app.percent = Some(52.0);
-                app.step_text = "Asking Windows Update (this can take a minute)...".into();
+                app.step_text = "Asking Windows Update...".into();
                 app.bubble = "Found 1 so far. Still checking the rest...".into();
+                app.settings.scan_secs = vec![22.0, 31.0, 48.0];
+                app.scan_started = Some(Instant::now());
+            }
+            DemoScene::Vendors => {
+                let hint = |device: &str, vendor: &str, note: &str| VendorHint {
+                    device: device.into(),
+                    vendor: vendor.into(),
+                    url: if vendor.is_empty() {
+                        ""
+                    } else {
+                        "https://example.com"
+                    }
+                    .into(),
+                    note: note.into(),
+                };
+                app.scanned_once = true;
+                app.mood = Mood::Happy;
+                app.percent = Some(100.0);
+                app.step_text = "Scan finished: 0 update(s) found.".into();
+                app.bubble = "I checked 242 devices and found nothing newer. A few drivers only come from their maker; they're listed below.".into();
+                app.empty_text = "Nothing to update.".into();
+                app.hints = vec![
+                    hint(
+                        "AMD: 3 drivers",
+                        "AMD",
+                        "AMD's own installer has its newest chipset drivers.",
+                    ),
+                    hint(
+                        "Logitech: 8 drivers",
+                        "Logitech",
+                        "Logitech G HUB updates these.",
+                    ),
+                    hint("Razer: 9 drivers", "Razer", "Razer Synapse updates these."),
+                    hint(
+                        "Samsung: 1 driver",
+                        "Samsung",
+                        "Samsung has its SSD drivers and firmware on its own site.",
+                    ),
+                    hint(
+                        "Other drivers",
+                        "",
+                        "Only their makers update these: Oracle Corporation, VB-Audio Software.",
+                    ),
+                    hint(
+                        "BIOS 2803 from 2022",
+                        "ASUS",
+                        "Newer ones often fix security issues. Your board: ROG STRIX B550-A GAMING.",
+                    ),
+                ];
             }
             DemoScene::Updating => {
                 app.scanned_once = true;
                 app.mood = Mood::Happy;
-                app.stages = scan_stages;
-                app.stage = Some(3);
                 app.percent = Some(100.0);
                 app.step_text = "Scan finished: 0 update(s) found.".into();
                 app.bubble = "All 242 devices are up to date. Nothing for you to do!".into();
@@ -348,7 +380,6 @@ impl DriverBuddyApp {
         app.update_found_at = long_ago;
         app.mood_changed = long_ago;
         app.bubble_shown = app.bubble.clone();
-        app.stage_changed = long_ago;
         app
     }
 
@@ -380,7 +411,6 @@ impl DriverBuddyApp {
         };
         self.update_error = None;
         self.update_step = Some(updater::Step::Downloading(0.0));
-        self.update_step_changed = Instant::now();
         let tx = self.update_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -432,14 +462,11 @@ impl DriverBuddyApp {
                             .update_step
                             .map(|s| std::mem::discriminant(&s))
                             .unwrap_or(std::mem::discriminant(&step))
-                    {
-                        self.update_step_changed = Instant::now();
-                    }
+                    {}
                     self.update_step = Some(step);
                 }
                 UpdateEvent::Applied(Ok(exe)) => {
                     // Installed. Show that for a moment, then start the new version (see logic()).
-                    self.update_step_changed = Instant::now();
                     self.update_done = Some((Instant::now(), exe));
                 }
                 UpdateEvent::Applied(Err(e)) => {
@@ -521,7 +548,8 @@ impl DriverBuddyApp {
         self.shown_percent = 0.0;
         self.empty_text = "Scanning...".into();
         self.bubble =
-            "I'm checking every device and asking NVIDIA and Windows Update what's new...".into();
+            "I'm checking every device and asking NVIDIA and Microsoft what's new...".into();
+        self.scan_started = Some(Instant::now());
         self.add_log(Level::Info, "Scan started.".into());
         self.worker.scan();
     }
@@ -571,22 +599,14 @@ impl DriverBuddyApp {
     fn receive(&mut self) {
         while let Ok(msg) = self.worker.messages.try_recv() {
             match msg {
-                Msg::Stages(names) => {
-                    // A new job: the bar starts over from 0%.
-                    if !names.is_empty() {
-                        self.shown_percent = 0.0;
-                    }
-                    self.stages = names;
-                    self.stage = None;
-                    self.stage_changed = Instant::now();
-                }
+                Msg::Now(text) => self.now_text = text,
                 Msg::Progress {
                     percent,
                     text,
                     level,
-                    stage,
                     ceiling,
                     eta,
+                    left,
                 } => {
                     match percent {
                         Some(_) => self.ceiling = None,
@@ -602,11 +622,10 @@ impl DriverBuddyApp {
                         }
                     }
                     self.percent = percent;
-                    if stage.is_some() && stage != self.stage {
-                        self.stage_changed = Instant::now();
-                    }
-                    if stage.is_some() {
-                        self.stage = stage;
+                    self.now_text = None;
+                    self.download_left = left;
+                    if self.step_text != text {
+                        self.step_since = Instant::now();
                     }
                     self.step_text = text.clone();
                     self.add_log(level, text);
@@ -628,8 +647,15 @@ impl DriverBuddyApp {
                     devices,
                     updates,
                     hints,
+                    unreachable,
                 } => {
                     self.busy = false;
+                    // A scan that couldn't ask everyone says nothing about how long one takes.
+                    if let Some(at) = self.scan_started.take()
+                        && unreachable.is_empty()
+                    {
+                        self.settings.add_scan_time(motion::secs_since(at));
+                    }
                     // Rows that already arrived live keep their place and entrance; only new ones animate in.
                     let now = Instant::now();
                     let mut times = Vec::with_capacity(updates.len());
@@ -649,17 +675,38 @@ impl DriverBuddyApp {
                     self.row_times = times;
                     self.rows_shown_at = now;
                     self.hints = hints;
-                    if self.rows.is_empty() {
+                    if !unreachable.is_empty() {
+                        // Never call it up to date when part of the check didn't happen.
+                        self.set_mood(Mood::Sad);
+                        self.shake_at = Some(self.started.elapsed().as_secs_f64());
+                        self.empty_text = "The check isn't complete.".into();
+                        let missed = unreachable.join(" and ");
+                        self.bubble = if self.rows.is_empty() {
+                            format!(
+                                "I couldn't check {missed}, so I may have missed something. Scan again, or press Show details to see why."
+                            )
+                        } else {
+                            format!(
+                                "I found {} update(s), but couldn't check {missed}. Scan again later for the rest.",
+                                self.rows.len()
+                            )
+                        };
+                    } else if self.rows.is_empty() {
                         self.set_mood(Mood::Happy);
                         self.hop_at = Some(self.started.elapsed().as_secs_f64()); // done: a little hop to confirm it
                         self.empty_text = "Nothing to update.".into();
-                        self.bubble =
-                            format!("All {devices} devices are up to date. Nothing for you to do!");
+                        self.bubble = if self.hints.is_empty() {
+                            format!("All {devices} devices are up to date. Nothing for you to do!")
+                        } else {
+                            format!(
+                                "I checked {devices} devices and found nothing newer. A few drivers only come from their maker; they're listed below."
+                            )
+                        };
                     } else {
                         self.set_mood(Mood::Idle);
                         self.hop_at = Some(self.started.elapsed().as_secs_f64()); // done: a little hop to confirm it
                         self.bubble = format!(
-                            "I checked {devices} devices and found {} update(s). Press Update all and I'll take care of it.",
+                            "I checked {devices} devices and found {} update(s). Press Update all, or untick what you'd rather skip.",
                             self.rows.len()
                         );
                     }
@@ -726,6 +773,7 @@ impl DriverBuddyApp {
                 }
                 Msg::Failed(e) => {
                     self.busy = false;
+                    self.scan_started = None;
                     self.set_mood(Mood::Sad);
                     self.shake_at = Some(self.started.elapsed().as_secs_f64()); // failed: a quick shake
                     self.percent = Some(0.0);
@@ -756,8 +804,8 @@ impl DriverBuddyApp {
     }
 
     /// True while something on screen is moving and needs every frame: a scan or install, the bar
-    /// catching up, a hop, shake or crossfade, rows arriving, the step checks and rings, the badge
-    /// appearing, or a dialog or the menu opening or closing. (Hover and checkbox fades ask egui for
+    /// catching up, a hop, shake or crossfade, rows arriving, the badge appearing,
+    /// or a dialog or the menu opening or closing. (Hover and checkbox fades ask egui for
     /// their own frames.)
     fn animating(&self) -> bool {
         let t = self.started.elapsed().as_secs_f64();
@@ -779,7 +827,6 @@ impl DriverBuddyApp {
             || self.row_times.iter().any(|t| {
                 Instant::now().saturating_duration_since(*t).as_secs_f32() < motion::ENTER + 0.05
             })
-            || recent(self.stage_changed, 1.2)
             || recent(self.update_found_at, 1.0)
             || recent(self.menu_opened, 0.25)
             || self.update_dialog.is_animating()
@@ -982,41 +1029,45 @@ impl DriverBuddyApp {
         });
     }
 
-    /// Named steps with check marks, then what's happening right now and the bar.
-    fn progress(&self, ui: &mut egui::Ui, t: f64) {
-        if !self.stages.is_empty() {
-            stepper(
-                ui,
-                &self.stages,
-                self.stage,
-                self.busy,
-                t,
-                motion::secs_since(self.stage_changed),
-            );
-            ui.add_space(12.0);
+    /// How long it takes, where that can be said honestly: a scan from how long the last ones took,
+    /// a download from its speed. Windows doesn't say how far a restore point or an install is.
+    fn time_hint(&self) -> Option<String> {
+        if !self.busy {
+            return None;
         }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.step_text).size(13.0).color(TEXT));
-            // A running timer on long, silent steps, so it's clear they're still going.
-            let waited = motion::secs_since(self.creep_since) as u64;
-            if self.busy && self.percent.is_none() && waited >= 8 {
-                ui.label(
-                    RichText::new(format!("({}:{:02})", waited / 60, waited % 60))
-                        .size(13.0)
-                        .color(FAINT),
-                );
+        if let Some(at) = self.scan_started {
+            return Some(scan_hint(&self.settings.scan_secs, motion::secs_since(at)));
+        }
+        self.download_left.map(left_hint)
+    }
+
+    /// The bar, and under it a small line with what's being checked right now.
+    fn progress(&self, ui: &mut egui::Ui, t: f64) {
+        bar(ui, self.shown_percent, self.busy, t);
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            ui.label(
+                RichText::new(format!("{:.0}%", self.shown_percent.floor()))
+                    .size(13.0)
+                    .color(MUTED)
+                    .strong(),
+            );
+            if let Some(hint) = self.time_hint() {
+                ui.label(RichText::new(hint).size(13.0).color(MUTED));
+                ui.add_space(4.0);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{:.0}%", self.shown_percent.floor()))
-                        .size(13.0)
-                        .color(MUTED)
-                        .strong(),
-                );
+            let text = self.now_text.as_ref().unwrap_or(&self.step_text);
+            // A running timer on long, silent steps, so it's clear they're still going.
+            let waited = motion::secs_since(self.step_since) as u64;
+            let silent = self.busy && self.now_text.is_none() && self.download_left.is_none();
+            let text = if silent && waited >= 8 {
+                format!("{text} ({}:{:02})", waited / 60, waited % 60)
+            } else {
+                text.clone()
+            };
+            ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(TEXT)).truncate());
             });
         });
-        ui.add_space(2.0);
-        bar(ui, self.shown_percent, self.busy, t);
     }
 
     /// Moves the shown percentage toward the real one each frame (easing, never backwards within
@@ -1054,7 +1105,12 @@ impl DriverBuddyApp {
                 // `height` is the card's outer height; take off the padding and border.
                 ui.set_height((height - 22.0).max(60.0));
                 if self.rows.is_empty() {
-                    let hints = self.hints.clone();
+                    // During a new scan the previous scan's cards would be stale.
+                    let hints = if self.busy {
+                        Vec::new()
+                    } else {
+                        self.hints.clone()
+                    };
                     ui.vertical_centered(|ui| {
                         let hints_height = hints.len() as f32 * 54.0;
                         ui.add_space(
@@ -1068,7 +1124,10 @@ impl DriverBuddyApp {
                     });
                     if !hints.is_empty() {
                         ui.add_space(14.0);
-                        vendor_hints(ui, &hints);
+                        egui::ScrollArea::vertical()
+                            .id_salt("hints")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| vendor_hints(ui, &hints));
                     }
                     return;
                 }
@@ -1285,8 +1344,12 @@ impl DriverBuddyApp {
                         self.restart_offered = false;
                     }
                 } else if !self.rows.is_empty() {
-                    if pill_icon(ui, Some(Icon::Download), "Update all", true, !self.busy).clicked()
-                    {
+                    let label = if self.rows.iter().all(|r| r.selected) {
+                        "Update all"
+                    } else {
+                        "Update selected"
+                    };
+                    if pill_icon(ui, Some(Icon::Download), label, true, !self.busy).clicked() {
                         self.start_install();
                     }
                     ui.add_space(6.0);
@@ -1576,7 +1639,6 @@ impl DriverBuddyApp {
         }
         let downloading = self.update_step;
         let done = self.update_done.is_some();
-        let step_changed = motion::secs_since(self.update_step_changed);
         let (update_error, busy) = (self.update_error.clone(), self.busy);
         let shown = animated_modal(ctx, "update-dialog", &mut self.update_dialog, 400.0, |ui| {
             let mut action = None;
@@ -1587,15 +1649,9 @@ impl DriverBuddyApp {
                         .color(TITLE),
                 );
                 ui.add_space(12.0);
-                // The same step indicator as a scan: Download, Check, Install, then all done.
-                let (current, percent, text) = match (done, step) {
-                    (true, _) => (
-                        3,
-                        100.0,
-                        "Installed! Restarting Driver Buddy...".to_string(),
-                    ),
+                let (percent, text) = match (done, step) {
+                    (true, _) => (100.0, "Installed! Restarting Driver Buddy...".to_string()),
                     (false, updater::Step::Downloading(p)) => (
-                        0,
                         90.0 * p,
                         format!(
                             "Downloading version {}... {:.0}%",
@@ -1604,25 +1660,15 @@ impl DriverBuddyApp {
                         ),
                     ),
                     (false, updater::Step::Checking) => {
-                        (1, 94.0, "Checking the download is genuine...".to_string())
+                        (94.0, "Checking the download is genuine...".to_string())
                     }
-                    (false, updater::Step::Installing) => (
-                        2,
-                        97.0,
-                        format!("Installing version {}...", release.version),
-                    ),
+                    (false, updater::Step::Installing) => {
+                        (97.0, format!("Installing version {}...", release.version))
+                    }
                 };
-                let names = [
-                    "Download".to_string(),
-                    "Check".to_string(),
-                    "Install".to_string(),
-                ];
                 let t = ui.input(|i| i.time);
-                stepper(ui, &names, Some(current), !done, t, step_changed);
-                ui.add_space(12.0);
-                ui.label(RichText::new(text).color(TEXT));
-                ui.add_space(6.0);
                 bar(ui, percent, !done, t);
+                ui.label(RichText::new(text).color(TEXT));
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("Driver Buddy restarts by itself when it's done.")
@@ -1724,7 +1770,9 @@ impl DriverBuddyApp {
 
     /// What to show for a copy that isn't the installed one, or None to go straight to the app.
     fn initial_setup(settings: &Settings) -> Option<Setup> {
-        if install::is_installed_copy() || settings.install_prompt_dismissed {
+        // A test build ("1.3.0-test") is for trying out, not for replacing the installed copy.
+        let test_build = updater::current_version().contains("-test");
+        if test_build || install::is_installed_copy() || settings.install_prompt_dismissed {
             return None;
         }
         let download = install::downloaded_copy();
@@ -2191,10 +2239,12 @@ pub enum DemoScene {
     UpdatePopup,
     Updating,
     Scanning,
+    /// Nothing newer, plus cards for drivers only their maker can update.
+    Vendors,
 }
 
 impl DemoScene {
-    pub const ALL: [(&'static str, DemoScene); 7] = [
+    pub const ALL: [(&'static str, DemoScene); 8] = [
         ("welcome", DemoScene::Welcome),
         ("updates", DemoScene::Updates),
         ("installing", DemoScene::Installing),
@@ -2202,6 +2252,7 @@ impl DemoScene {
         ("update-popup", DemoScene::UpdatePopup),
         ("updating", DemoScene::Updating),
         ("scanning", DemoScene::Scanning),
+        ("vendors", DemoScene::Vendors),
     ];
 
     pub fn from_name(name: &str) -> Option<DemoScene> {
@@ -2565,31 +2616,62 @@ fn resize_edges(ui: &mut egui::Ui, w: Rect) {
     }
 }
 
-/// The orange progress bar, filled to `percent`. While `active`, a soft light sweeps over the
-/// filled part so a slow step never looks frozen.
-fn bar(ui: &mut egui::Ui, percent: f32, active: bool, t: f64) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 6.0, BORDER);
-    let mut fill = rect;
-    fill.set_width(rect.width() * (percent / 100.0).clamp(0.0, 1.0));
-    if fill.width() < 0.5 {
-        return;
+/// "Usually 20 to 50 sec", from how long the last scans took, in steps of 5 seconds.
+fn scan_hint(recent: &[f32], elapsed: f32) -> String {
+    let slowest = recent.iter().copied().fold(0.0, f32::max);
+    let limit = if recent.is_empty() { 60.0 } else { slowest };
+    if elapsed > limit + 5.0 {
+        return "Taking longer than usual".into();
     }
-    painter.rect_filled(fill, 6.0, ORANGE);
-    if active && fill.width() > 24.0 {
-        let sheen_w = 60.0_f32.min(fill.width());
-        let x = fill.left() + ((t * 0.6).fract() as f32) * (fill.width() + sheen_w) - sheen_w;
-        let clip = painter.with_clip_rect(fill);
-        for i in 0..12 {
-            // A soft band: brightest in the middle, fading to both sides.
-            let a = 1.0 - ((i as f32 - 5.5) / 6.0).abs();
-            let band = egui::Rect::from_min_size(
-                Pos2::new(x + i as f32 * sheen_w / 12.0, fill.top()),
-                Vec2::new(sheen_w / 12.0 + 0.5, fill.height()),
-            );
-            clip.rect_filled(band, 0.0, Color32::from_white_alpha((46.0 * a) as u8));
-        }
+    if recent.is_empty() {
+        return "Usually under a minute".into();
+    }
+    let fastest = recent.iter().copied().fold(f32::MAX, f32::min);
+    let from = ((fastest / 5.0).floor() * 5.0).max(5.0);
+    let to = ((slowest / 5.0).ceil() * 5.0).max(from);
+    if to - from <= 5.0 {
+        format!("Usually about {to:.0} sec")
+    } else {
+        format!("Usually {from:.0} to {to:.0} sec")
+    }
+}
+
+/// Rounded, so it counts down calmly instead of jumping around.
+fn left_hint(secs: f32) -> String {
+    if secs < 10.0 {
+        "A few seconds left".into()
+    } else if secs <= 50.0 {
+        format!("About {:.0} sec left", (secs / 10.0).ceil() * 10.0)
+    } else {
+        format!("About {:.0} min left", (secs / 60.0).round().max(1.0))
+    }
+}
+
+/// The progress bar: a row of chunky blocks, about the size of the mascot's own pixels, filled to
+/// `percent`. While `active`, the next block blinks so a slow step never looks frozen.
+fn bar(ui: &mut egui::Ui, percent: f32, active: bool, t: f64) {
+    const GAP: f32 = 3.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    let count = ((rect.width() + GAP) / 20.0).round().max(1.0);
+    let pitch = (rect.width() + GAP) / count;
+    let filled = (percent / 100.0).clamp(0.0, 1.0) * count;
+    let pixels = ui.ctx().pixels_per_point();
+    for i in 0..count as usize {
+        let block = egui::Rect::from_min_size(
+            Pos2::new(rect.left() + i as f32 * pitch, rect.top()),
+            Vec2::new(pitch - GAP, rect.height()),
+        );
+        let next = i == filled as usize;
+        let color = if (i as f32) < filled.floor() {
+            ORANGE
+        } else if active && next && (t * 3.0) as i64 % 2 == 0 {
+            mix(BORDER, ORANGE, 0.5)
+        } else {
+            BORDER
+        };
+        // On whole screen pixels, so every edge is sharp.
+        ui.painter()
+            .rect_filled(block.round_to_pixels(pixels), 0.0, color);
     }
 }
 
@@ -2710,27 +2792,29 @@ fn open_url(url: &str) {
     }
 }
 
-/// Cards for AMD/Intel graphics, pointing to the vendor's own driver page.
+/// Cards for drivers only their vendor can update, pointing to the vendor's own page.
 fn vendor_hints(ui: &mut egui::Ui, hints: &[VendorHint]) {
     for h in hints {
-        Frame::new().fill(BG).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&h.device).color(TEXT).strong());
-                    ui.label(
-                        RichText::new(format!("{} doesn't always put its newest graphics driver on Windows Update.", h.vendor))
-                            .size(12.5)
-                            .color(MUTED),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if link(ui, &format!("Check {}'s site", h.vendor)).clicked() {
-                        open_url(&h.url);
-                    }
+        Frame::new()
+            .fill(BG)
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&h.device).color(TEXT).strong());
+                        ui.label(RichText::new(&h.note).size(12.5).color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !h.url.is_empty()
+                            && link(ui, &format!("Check {}'s site", h.vendor)).clicked()
+                        {
+                            open_url(&h.url);
+                        }
+                    });
                 });
             });
-        });
         ui.add_space(6.0);
     }
 }
@@ -2979,124 +3063,6 @@ fn pill_icon(
     }
 }
 
-/// Step indicator: a circle per step, joined by lines. Done steps get a check mark, the current one
-/// a gently pulsing dot, upcoming ones an empty ring. `current` past the last step means all done.
-/// `changed` is how long ago the current step changed: the step that just finished pops its check
-/// in (no bounce), the line to the next step fills from left to right, and when everything is done
-/// each check sends out one soft ring, one after another, to confirm it.
-fn stepper(
-    ui: &mut egui::Ui,
-    names: &[String],
-    current: Option<usize>,
-    busy: bool,
-    t: f64,
-    changed: f32,
-) {
-    let font_done = FontId::new(13.0, FontFamily::Proportional);
-    let font_now = FontId::new(13.0, bold());
-    let n = names.len();
-    let current = current.unwrap_or(0);
-    let galleys: Vec<_> = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let (font, color) = if i == current && busy {
-                (font_now.clone(), TITLE)
-            } else if i < current {
-                (font_done.clone(), TEXT)
-            } else {
-                (font_done.clone(), FAINT)
-            };
-            ui.painter().layout_no_wrap(name.clone(), font, color)
-        })
-        .collect();
-
-    let dot = 20.0;
-    let gap = 8.0;
-    let items_w: f32 = galleys.iter().map(|g| dot + gap + g.size().x).sum();
-    let width = ui.available_width();
-    let connector = if n > 1 {
-        ((width - items_w) / (n - 1) as f32).max(16.0)
-    } else {
-        0.0
-    };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, dot), Sense::hover());
-    let painter = ui.painter();
-    let y = rect.center().y;
-    let mut x = rect.left();
-    let all_done = !busy && current >= n;
-
-    for (i, galley) in galleys.into_iter().enumerate() {
-        let c = Pos2::new(x + dot / 2.0, y);
-        // Only steps that really finished get a check; a job that stopped early leaves its step open.
-        let done = i < current;
-        let now = i == current && busy;
-        if done && !now {
-            // The step that just finished pops in: 70% → 100% size and fading in, ease-out.
-            let pop = if i + 1 == current {
-                motion::ease_out(changed / motion::ENTER)
-            } else {
-                1.0
-            };
-            let r = dot / 2.0 * (0.7 + 0.3 * pop);
-            painter.circle_filled(c, r, ORANGE.gamma_multiply(0.4 + 0.6 * pop));
-            let s = Stroke::new(1.8, Color32::WHITE.gamma_multiply(pop));
-            painter.line_segment(
-                [
-                    Pos2::new(c.x - 4.0, c.y + 0.5),
-                    Pos2::new(c.x - 1.0, c.y + 3.5),
-                ],
-                s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(c.x - 1.0, c.y + 3.5),
-                    Pos2::new(c.x + 4.5, c.y - 3.0),
-                ],
-                s,
-            );
-            if all_done {
-                // One soft ring per check, 80 ms apart: "all done".
-                let ring = ((changed - 0.15 - i as f32 * 0.08) / 0.5).clamp(0.0, 1.0);
-                if ring > 0.0 && ring < 1.0 {
-                    let k = motion::ease_out(ring);
-                    painter.circle_stroke(
-                        c,
-                        dot / 2.0 + 8.0 * k,
-                        Stroke::new(2.0, ORANGE.gamma_multiply(0.45 * (1.0 - k))),
-                    );
-                }
-            }
-        } else if now {
-            painter.circle_stroke(c, dot / 2.0 - 1.0, Stroke::new(2.0, ORANGE));
-            let pulse = 3.0 + ((t * 4.0).sin() as f32 + 1.0) * 1.2;
-            painter.circle_filled(c, pulse, ORANGE);
-        } else {
-            painter.circle_stroke(c, dot / 2.0 - 1.0, Stroke::new(1.5, BORDER));
-        }
-        let label_x = x + dot + gap;
-        let w = galley.size().x;
-        painter.galley(Pos2::new(label_x, y - galley.size().y / 2.0), galley, TEXT);
-        x = label_x + w;
-        if i + 1 < n {
-            let (a, b) = (Pos2::new(x + 8.0, y), Pos2::new(x + connector - 8.0, y));
-            painter.line_segment([a, b], Stroke::new(2.0, BORDER));
-            // Done lines are orange; the newest one fills from left to right (a mask reveal).
-            let fill = if i + 1 < current {
-                1.0
-            } else if i + 1 == current {
-                motion::ease_in_out(changed / 0.25)
-            } else {
-                0.0
-            };
-            if fill > 0.0 {
-                painter.line_segment([a, a + (b - a) * fill], Stroke::new(2.0, ORANGE));
-            }
-            x += connector;
-        }
-    }
-}
-
 /// Light theme in Driver Buddy's colors, with Segoe UI when Windows has it.
 fn setup_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -3150,4 +3116,26 @@ fn setup_style(ctx: &egui::Context) {
         style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ORANGE);
         style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, TEXT);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_how_long_a_scan_usually_takes() {
+        assert_eq!(scan_hint(&[], 5.0), "Usually under a minute");
+        assert_eq!(scan_hint(&[31.0, 22.0, 48.0], 5.0), "Usually 20 to 50 sec");
+        assert_eq!(scan_hint(&[31.0, 32.0], 5.0), "Usually about 35 sec");
+        assert_eq!(scan_hint(&[31.0, 32.0], 38.0), "Taking longer than usual");
+        assert_eq!(scan_hint(&[], 70.0), "Taking longer than usual");
+    }
+
+    #[test]
+    fn rounds_the_time_left() {
+        assert_eq!(left_hint(4.0), "A few seconds left");
+        assert_eq!(left_hint(31.0), "About 40 sec left");
+        assert_eq!(left_hint(55.0), "About 1 min left");
+        assert_eq!(left_hint(110.0), "About 2 min left");
+    }
 }

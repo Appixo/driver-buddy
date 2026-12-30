@@ -20,6 +20,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     IPersistFile,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Programs, IShellLinkW, IsUserAnAdmin,
@@ -365,6 +366,26 @@ fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
 /// The user's Downloads folder.
 pub fn downloads_dir() -> Option<PathBuf> {
     known_folder(&FOLDERID_Downloads).ok()
+}
+
+/// Windows' own System32 folder, asked from Windows itself: the elevated helper starts tools from it.
+pub fn system32() -> PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return PathBuf::from(r"C:\Windows\System32");
+    }
+    PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// The Windows build number, e.g. 26200 for Windows 11 25H2; 0 when unknown.
+pub fn windows_build() -> u32 {
+    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .and_then(|k| k.get_value::<String, _>("CurrentBuild"))
+        .ok()
+        .and_then(|b| b.parse().ok())
+        .unwrap_or(0)
 }
 
 /// The "Driver Buddy" entry in the user's Start menu.

@@ -15,6 +15,9 @@ pub struct Settings {
     /// Where the window was last time (monitor, size, maximized), so it reopens there.
     #[serde(default)]
     pub window: Option<crate::window::Placement>,
+    /// How many seconds the last few complete scans took, newest last, to say how long one takes.
+    #[serde(default)]
+    pub scan_secs: Vec<f32>,
 }
 
 fn path() -> std::path::PathBuf {
@@ -22,6 +25,14 @@ fn path() -> std::path::PathBuf {
 }
 
 impl Settings {
+    /// Remembers how long a complete scan took; the last five say enough.
+    pub fn add_scan_time(&mut self, secs: f32) {
+        self.scan_secs.push(secs);
+        let extra = self.scan_secs.len().saturating_sub(5);
+        self.scan_secs.drain(..extra);
+        self.save();
+    }
+
     pub fn load() -> Self {
         std::fs::read_to_string(path())
             .ok()

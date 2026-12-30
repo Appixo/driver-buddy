@@ -20,7 +20,7 @@ const OVERVIEW_LABELS: &[(u8, f32, f32)] = &[
     (2, 318.0, 20.0),  // update available badge
     (3, 479.0, 48.0),  // menu
     (4, 174.0, 116.0), // mascot and speech bubble
-    (5, 14.0, 236.0),  // steps and progress
+    (5, 14.0, 215.0),  // progress
     (6, 26.0, 308.0),  // update list
     (7, 114.0, 672.0), // show details
     (8, 500.0, 660.0), // main action

@@ -5,10 +5,13 @@
 //! install mode (`--install <job>`). That helper writes its progress to a file next to the job,
 //! which the window's worker follows and shows live.
 
+mod catalog;
 mod devices;
+mod hdaudio;
 pub mod install;
 mod nvidia;
 mod system;
+mod vendors;
 mod winupdate;
 
 pub use system::{data_dir, logs_dir};
@@ -17,7 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::Duration;
 
@@ -43,12 +46,14 @@ pub struct UpdateRow {
     pub selected: bool,
 }
 
-/// A graphics card whose vendor doesn't always put its newest driver on Windows Update.
+/// Something to check at the vendor itself, because no official source covers it (fully).
+/// Without a `url` it's only a note.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VendorHint {
     pub device: String,
     pub vendor: String,
     pub url: String,
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,16 +69,14 @@ pub struct ResultRow {
 /// Messages to the window. The install helper sends the same messages, one JSON object per line.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Msg {
-    /// The named steps of the job that's starting (shown as a step indicator). Empty clears it.
-    Stages(Vec<String>),
-    /// `percent` is None while a step has no measurable progress. `stage` is the index into the
-    /// last `Stages`; equal to its length once everything is done.
+    /// The device being checked at this moment, for the line under the bar. It changes too often to
+    /// log. None goes back to the text of the last `Progress`.
+    Now(Option<String>),
+    /// `percent` is None while a step has no measurable progress.
     Progress {
         percent: Option<f32>,
         text: String,
         level: Level,
-        #[serde(default)]
-        stage: Option<usize>,
         /// Where the bar may creep to while `percent` is None (the end of the current step).
         #[serde(default)]
         ceiling: Option<f32>,
@@ -81,6 +84,9 @@ pub enum Msg {
         /// creeps at a matching pace instead of rushing to the end and waiting there.
         #[serde(default)]
         eta: Option<f32>,
+        /// Seconds a running download still needs at its speed so far.
+        #[serde(default)]
+        left: Option<f32>,
     },
     /// Updates found so far during a scan, to show right away. `Scanned` follows with the full list.
     Found(Vec<UpdateRow>),
@@ -88,6 +94,8 @@ pub enum Msg {
         devices: usize,
         updates: Vec<UpdateRow>,
         hints: Vec<VendorHint>,
+        /// Sources that couldn't be asked, so "nothing found" isn't the whole story.
+        unreachable: Vec<String>,
     },
     Installed {
         results: Vec<ResultRow>,
@@ -140,12 +148,10 @@ impl Worker {
 
 /// Sends progress somewhere: to the window, or (in the install helper) to the progress file.
 /// A step owns a slice of the bar (`base`..`base + span`); fractions inside it map onto that slice.
-/// Each `step` call also moves on to the next named stage announced by `stages`.
 pub struct Reporter {
     sink: Box<dyn Fn(Msg) + Send>,
     base: f32,
     span: f32,
-    stage: Option<usize>,
 }
 
 impl Reporter {
@@ -154,20 +160,12 @@ impl Reporter {
             sink: Box::new(sink),
             base: 0.0,
             span: 100.0,
-            stage: None,
         }
-    }
-
-    /// Announces the named steps of a job; the following `step` calls walk through them in order.
-    pub fn stages(&mut self, names: Vec<String>) {
-        self.stage = None;
-        (self.sink)(Msg::Stages(names));
     }
 
     pub fn step(&mut self, base: f32, span: f32) {
         self.base = base;
         self.span = span;
-        self.stage = Some(self.stage.map_or(0, |s| s + 1));
     }
 
     pub fn report(&self, text: impl Into<String>, fraction: Option<f32>, level: Level) {
@@ -178,9 +176,9 @@ impl Reporter {
             percent,
             text,
             level,
-            stage: self.stage,
             ceiling: fraction.is_none().then_some(self.base + self.span),
             eta: None,
+            left: None,
         });
     }
 
@@ -192,9 +190,22 @@ impl Reporter {
             percent: None,
             text,
             level: Level::Info,
-            stage: self.stage,
             ceiling: Some(self.base + self.span),
             eta: Some(expected_secs),
+            left: None,
+        });
+    }
+
+    /// Download progress. `left` comes from `secs_left`. It comes many times per download, so the
+    /// log file only gets a line from the download itself, when it starts.
+    pub fn downloading(&self, text: impl Into<String>, fraction: f32, left: Option<f32>) {
+        (self.sink)(Msg::Progress {
+            percent: Some(self.base + self.span * fraction.clamp(0.0, 1.0)),
+            text: text.into(),
+            level: Level::Info,
+            ceiling: None,
+            eta: None,
+            left,
         });
     }
 
@@ -207,10 +218,19 @@ impl Reporter {
     }
 }
 
+/// Seconds a download still needs at its average speed so far. None in the first seconds, when
+/// that speed says little, and when the size is unknown.
+fn secs_left(elapsed: f32, done: f64, total: f64) -> Option<f32> {
+    (elapsed >= 3.0 && done > 0.0 && total >= done)
+        .then(|| (f64::from(elapsed) * (total - done) / done) as f32)
+}
+
 /// One found update and what is needed to install it.
 enum Update {
     Nvidia(nvidia::NvidiaUpdate),
+    NvidiaAudio(hdaudio::HdAudioUpdate),
     Windows(winupdate::WuOffer),
+    Catalog(catalog::CatalogOffer),
 }
 
 impl Update {
@@ -224,11 +244,28 @@ impl Update {
                 size: u.size.clone(),
                 selected: true,
             },
+            Update::NvidiaAudio(u) => UpdateRow {
+                device: u.device.clone(),
+                installed: u.installed.clone(),
+                latest: u.latest.clone(),
+                source: "NVIDIA".into(),
+                // Nothing to download: it comes from NVIDIA's last graphics driver install.
+                size: "Comes with your graphics driver".into(),
+                selected: true,
+            },
             Update::Windows(u) => UpdateRow {
                 device: u.device.clone(),
                 installed: u.installed.clone(),
                 latest: u.title.clone(),
                 source: "Windows Update".into(),
+                size: u.size.clone(),
+                selected: true,
+            },
+            Update::Catalog(u) => UpdateRow {
+                device: u.device.clone(),
+                installed: u.installed.clone(),
+                latest: u.latest.clone(),
+                source: "Microsoft Catalog".into(),
                 size: u.size.clone(),
                 selected: true,
             },
@@ -240,7 +277,11 @@ impl Update {
 #[derive(Serialize, Deserialize)]
 struct Job {
     nvidia: Vec<nvidia::NvidiaUpdate>,
+    #[serde(default)]
+    nvidia_audio: Vec<hdaudio::HdAudioUpdate>,
     windows: Vec<WuJob>,
+    #[serde(default)]
+    catalog: Vec<catalog::CatalogOffer>,
 }
 
 /// A Windows Update offer, by its update ID; the helper looks it up again, since COM objects can't cross processes.
@@ -266,13 +307,14 @@ fn worker_main(commands: Receiver<Command>, tx: Sender<Msg>, ctx: egui::Context)
             Command::Scan => {
                 system::log_line("Scan started.");
                 match scan(&mut rep) {
-                    Ok((devices, updates, hints)) => {
-                        let rows = updates.iter().map(Update::row).collect();
-                        found = updates;
+                    Ok(s) => {
+                        let rows = s.updates.iter().map(Update::row).collect();
+                        found = s.updates;
                         rep.send(Msg::Scanned {
-                            devices,
+                            devices: s.devices,
                             updates: rows,
-                            hints,
+                            hints: s.hints,
+                            unreachable: s.unreachable,
                         });
                     }
                     Err(e) => rep.send(Msg::Failed(e)),
@@ -281,7 +323,9 @@ fn worker_main(commands: Receiver<Command>, tx: Sender<Msg>, ctx: egui::Context)
             Command::Install { picked } => {
                 let mut job = Job {
                     nvidia: Vec::new(),
+                    nvidia_audio: Vec::new(),
                     windows: Vec::new(),
+                    catalog: Vec::new(),
                 };
                 for u in found
                     .iter()
@@ -291,15 +335,20 @@ fn worker_main(commands: Receiver<Command>, tx: Sender<Msg>, ctx: egui::Context)
                 {
                     match u {
                         Update::Nvidia(n) => job.nvidia.push(n.clone()),
+                        Update::NvidiaAudio(a) => job.nvidia_audio.push(a.clone()),
                         Update::Windows(w) => job.windows.push(WuJob {
                             update_id: w.update_id.clone(),
                             title: w.title.clone(),
                         }),
+                        Update::Catalog(c) => job.catalog.push(c.clone()),
                     }
                 }
                 system::log_line(&format!(
                     "Updating {} driver(s).",
-                    job.nvidia.len() + job.windows.len()
+                    job.nvidia.len()
+                        + job.nvidia_audio.len()
+                        + job.windows.len()
+                        + job.catalog.len()
                 ));
                 let msg = run_elevated_install(&mut rep, &job);
                 rep.send(msg);
@@ -308,12 +357,46 @@ fn worker_main(commands: Receiver<Command>, tx: Sender<Msg>, ctx: egui::Context)
     }
 }
 
-fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), String> {
-    rep.stages(vec![
-        "Your devices".into(),
-        "NVIDIA".into(),
-        "Windows Update".into(),
-    ]);
+/// Waits for a result and meanwhile shows which device is being looked up, at a pace that can be
+/// read. None when the other side stopped without a result.
+fn wait_showing_names<T>(
+    rep: &Reporter,
+    result: &Receiver<T>,
+    names: &Receiver<String>,
+) -> Option<T> {
+    let mut showing = false;
+    loop {
+        match result.recv_timeout(Duration::from_millis(400)) {
+            Ok(r) => return Some(r),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let mut latest = None;
+        let finished = loop {
+            match names.try_recv() {
+                Ok(name) => latest = Some(name),
+                Err(e) => break e == TryRecvError::Disconnected,
+            }
+        };
+        if let Some(name) = latest {
+            rep.send(Msg::Now(Some(format!("Checking {name}..."))));
+            showing = true;
+        } else if finished && showing {
+            rep.send(Msg::Now(None));
+            showing = false;
+        }
+    }
+}
+
+/// Everything a scan found.
+struct Scan {
+    devices: usize,
+    updates: Vec<Update>,
+    hints: Vec<VendorHint>,
+    unreachable: Vec<String>,
+}
+
+fn scan(rep: &mut Reporter) -> Result<Scan, String> {
     // The Windows Update search is the slow part (about 10 seconds) and needs nothing else, so it
     // starts right away on its own thread while devices are listed and NVIDIA is asked.
     // First what Windows already found in its own last check (about a second, no internet), as a
@@ -337,6 +420,35 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
     );
 
     let mut updates = Vec::new();
+    let mut unreachable: Vec<String> = Vec::new();
+
+    let without_driver = devices::without_driver().unwrap_or_else(|e| {
+        rep.report(
+            format!("Couldn't check for devices without a driver: {e}"),
+            None,
+            Level::Error,
+        );
+        Vec::new()
+    });
+    for d in &without_driver {
+        rep.report(format!("{}: has no driver", d.name), None, Level::Warn);
+    }
+    // The catalog is asked at the same time as Windows Update, so it adds little or no time.
+    let lookups: Vec<devices::Device> = devices
+        .iter()
+        .filter(|d| !nvidia::matches(d) && !hdaudio::matches(d))
+        .chain(&without_driver)
+        .filter(|d| catalog::matches(d))
+        .cloned()
+        .collect();
+    let (name_tx, names) = channel::<String>();
+    let (catalog_tx, catalog_rx) = channel();
+    thread::spawn(move || {
+        let answers = catalog::check_all(&lookups, |dev| {
+            let _ = name_tx.send(dev.name.clone());
+        });
+        let _ = catalog_tx.send(lookups.into_iter().zip(answers).collect::<Vec<_>>());
+    });
 
     rep.step(15.0, 15.0);
     let gpus: Vec<_> = devices.iter().filter(|d| nvidia::matches(d)).collect();
@@ -359,15 +471,53 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
                 updates.push(update);
             }
             Ok(None) => rep.report(format!("{}: up to date", dev.name), Some(done), Level::Ok),
+            Err(e) => {
+                unreachable.push("NVIDIA".into());
+                rep.report(
+                    format!("{}: check failed: {e}", dev.name),
+                    Some(done),
+                    Level::Error,
+                )
+            }
+        }
+    }
+
+    // NVIDIA's HD Audio (sound over HDMI/DisplayPort) should be the build that came with the
+    // graphics driver. With a graphics update pending, NVIDIA's package brings the right one along.
+    let gpu_update_found = updates.iter().any(|u| matches!(u, Update::Nvidia(_)));
+    for dev in devices.iter().filter(|d| hdaudio::matches(d)) {
+        if gpu_update_found {
+            rep.report(
+                format!("{}: comes with the graphics driver update", dev.name),
+                None,
+                Level::Info,
+            );
+            continue;
+        }
+        match hdaudio::check(dev) {
+            Ok(Some(a)) => {
+                rep.report(
+                    format!(
+                        "{}: {} -> {} (the version from your NVIDIA graphics driver)",
+                        dev.name, a.installed, a.latest
+                    ),
+                    None,
+                    Level::Warn,
+                );
+                let update = Update::NvidiaAudio(a);
+                rep.send(Msg::Found(vec![update.row()]));
+                updates.push(update);
+            }
+            Ok(None) => rep.report(format!("{}: up to date", dev.name), None, Level::Ok),
             Err(e) => rep.report(
                 format!("{}: check failed: {e}", dev.name),
-                Some(done),
+                None,
                 Level::Error,
             ),
         }
     }
 
-    rep.step(30.0, 70.0);
+    rep.step(30.0, 60.0);
     let to_updates = |offers: Vec<winupdate::WuOffer>| -> Vec<Update> {
         offers
             .into_iter()
@@ -397,10 +547,9 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
     }
     // It has been searching since the start; expect only the rest of its usual ~12 seconds.
     let left = (12.0 - wu_started.elapsed().as_secs_f32()).max(2.0);
-    rep.waiting("Asking Windows Update (this can take a minute)...", left);
-    let offers = wu_rx
-        .recv()
-        .unwrap_or_else(|_| Err("the Windows Update search stopped unexpectedly".into()));
+    rep.waiting("Asking Windows Update...", left);
+    let offers = wait_showing_names(rep, &wu_rx, &names)
+        .unwrap_or_else(|| Err("the Windows Update search stopped unexpectedly".into()));
     match offers {
         Ok(offers) => {
             let found = to_updates(offers);
@@ -420,14 +569,69 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
             }
             updates.extend(found);
         }
-        Err(e) => rep.report(
-            format!("Windows Update search failed: {e}"),
-            Some(1.0),
-            Level::Error,
-        ),
+        Err(e) => {
+            unreachable.push("Windows Update".into());
+            rep.report(
+                format!("Windows Update search failed: {e}"),
+                Some(1.0),
+                Level::Error,
+            )
+        }
     }
+
+    rep.step(90.0, 10.0);
+    rep.waiting("Asking Microsoft's driver catalog...", 4.0);
+    let answers = wait_showing_names(rep, &catalog_rx, &names).unwrap_or_default();
+    let mut listed: Vec<String> = Vec::new();
+    let mut offers: Vec<catalog::CatalogOffer> = Vec::new();
+    let mut failed = 0;
+    for (dev, answer) in &answers {
+        match answer {
+            Ok(a) => {
+                if a.listed {
+                    listed.push(dev.device_id.clone());
+                }
+                offers.extend(a.offer.clone());
+            }
+            Err(e) => {
+                failed += 1;
+                rep.report(
+                    format!("{}: catalog check failed: {e}", dev.name),
+                    None,
+                    Level::Error,
+                );
+            }
+        }
+    }
+    if failed > 0 {
+        unreachable.push("Microsoft's catalog".into());
+    }
+    // Windows Update's own offer for a device wins, and one driver for several devices is one row.
+    let offered: Vec<String> = updates.iter().map(|u| u.row().device).collect();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    offers.retain(|o| {
+        let key = (o.title.clone(), o.device.clone());
+        let keep = !offered.contains(&o.device) && !seen.contains(&key);
+        seen.push(key);
+        keep
+    });
+    rep.report(
+        format!(
+            "Microsoft's catalog knows {} of your vendor devices and has {} newer driver(s).",
+            listed.len(),
+            offers.len()
+        ),
+        Some(1.0),
+        if failed > 0 { Level::Warn } else { Level::Ok },
+    );
+    let found: Vec<Update> = offers.into_iter().map(Update::Catalog).collect();
+    if !found.is_empty() {
+        rep.send(Msg::Found(found.iter().map(Update::row).collect()));
+        updates.extend(found);
+    }
+
     // AMD and Intel graphics with no update offered here: point to the vendor's own driver page.
-    let hints = devices
+    let mut hints = devices
         .iter()
         .filter(|d| d.class.eq_ignore_ascii_case("DISPLAY"))
         .filter(|d| !updates.iter().any(|u| u.row().device == d.name))
@@ -450,9 +654,50 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
                 device: d.name.clone(),
                 vendor: vendor.into(),
                 url: url.into(),
+                note: format!(
+                    "{vendor} doesn't always put its newest graphics driver on Windows Update."
+                ),
             })
         })
         .collect::<Vec<_>>();
+    for d in &without_driver {
+        if !updates.iter().any(|u| u.row().device == d.name) {
+            hints.push(VendorHint {
+                device: d.name.clone(),
+                vendor: String::new(),
+                url: String::new(),
+                note: "Has no driver, and Microsoft has none for it. Check your PC maker's site."
+                    .into(),
+            });
+        }
+    }
+    // Vendor drivers nobody could be asked about: name them instead of calling them up to date.
+    let unchecked: Vec<&devices::Device> = devices
+        .iter()
+        .filter(|d| !d.provider.is_empty() && !d.provider.to_lowercase().starts_with("microsoft"))
+        .filter(|d| !nvidia::matches(d) && !hdaudio::matches(d))
+        .filter(|d| !listed.contains(&d.device_id))
+        .filter(|d| {
+            !answers
+                .iter()
+                .any(|(a, r)| r.is_err() && a.device_id == d.device_id)
+        })
+        .filter(|d| !updates.iter().any(|u| u.row().device == d.name))
+        .collect();
+    for d in &unchecked {
+        rep.report(
+            format!(
+                "{} {} ({}): only the vendor can tell",
+                d.name, d.version, d.provider
+            ),
+            None,
+            Level::Info,
+        );
+    }
+    hints.extend(vendors::hints(&unchecked));
+    hints.extend(
+        devices::board().and_then(|b| vendors::bios_hint(&b, chrono::Local::now().date_naive())),
+    );
 
     rep.step(100.0, 0.0);
     rep.report(
@@ -460,14 +705,20 @@ fn scan(rep: &mut Reporter) -> Result<(usize, Vec<Update>, Vec<VendorHint>), Str
         Some(1.0),
         Level::Ok,
     );
-    Ok((devices.len(), updates, hints))
+    unreachable.dedup();
+    Ok(Scan {
+        devices: devices.len() + without_driver.len(),
+        updates,
+        hints,
+        unreachable,
+    })
 }
 
 /// The Windows Update ID of an update, to recognize the same offer from the cached and online search.
 fn update_id(u: &Update) -> Option<String> {
     match u {
         Update::Windows(o) => Some(o.update_id.clone()),
-        Update::Nvidia(_) => None,
+        Update::Nvidia(_) | Update::NvidiaAudio(_) | Update::Catalog(_) => None,
     }
 }
 
@@ -500,8 +751,6 @@ fn run_elevated_install(rep: &mut Reporter, job: &Job) -> Msg {
         return Msg::Failed(format!("Couldn't prepare the install: {e}"));
     }
 
-    // The helper announces its own steps once it runs; until then just the waiting message.
-    rep.stages(Vec::new());
     rep.step(0.0, 100.0);
     // Some(0.0), not None: the bar must not creep while Windows waits for the user.
     rep.info("Waiting for you to allow admin rights...", Some(0.0));
@@ -546,7 +795,7 @@ fn run_elevated_install(rep: &mut Reporter, job: &Job) -> Msg {
         while let Some(nl) = pending.find('\n') {
             let line: String = pending.drain(..=nl).collect();
             match serde_json::from_str::<Msg>(line.trim()) {
-                Ok(msg @ (Msg::Progress { .. } | Msg::Stages(_))) => rep.send(msg),
+                Ok(msg @ Msg::Progress { .. }) => rep.send(msg),
                 Ok(msg) => last = Some(msg),
                 Err(_) => {}
             }
@@ -605,18 +854,6 @@ pub fn run_install_helper(job_path: &Path) -> i32 {
 }
 
 fn install(rep: &mut Reporter, job: Job) -> Msg {
-    let mut stages = vec!["Restore point".to_string()];
-    for u in &job.nvidia {
-        stages.push(if job.nvidia.len() > 1 {
-            format!("NVIDIA ({})", u.device)
-        } else {
-            "NVIDIA driver".into()
-        });
-    }
-    if !job.windows.is_empty() {
-        stages.push("Windows Update".into());
-    }
-    rep.stages(stages);
     rep.step(0.0, 8.0);
     rep.waiting("Making a restore point first, just in case...", 20.0);
     match system::create_restore_point() {
@@ -631,7 +868,10 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
         }
     }
 
-    let steps = job.nvidia.len() + usize::from(!job.windows.is_empty());
+    let steps = job.nvidia.len()
+        + usize::from(!job.nvidia_audio.is_empty())
+        + usize::from(!job.windows.is_empty())
+        + usize::from(!job.catalog.is_empty());
     let span = 92.0 / steps.max(1) as f32;
     let mut base = 8.0;
     let mut results = Vec::new();
@@ -650,6 +890,20 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
             if r.ok { Level::Ok } else { Level::Error },
         );
         results.push(r);
+        base += span;
+    }
+
+    if !job.nvidia_audio.is_empty() {
+        rep.step(base, span);
+        for a in &job.nvidia_audio {
+            let r = hdaudio::install(a, rep);
+            rep.report(
+                format!("{}: {}", r.update, r.detail),
+                Some(1.0),
+                if r.ok { Level::Ok } else { Level::Error },
+            );
+            results.push(r);
+        }
         base += span;
     }
 
@@ -720,6 +974,23 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
                 });
             }
         }
+        base += span;
+    }
+
+    if !job.catalog.is_empty() {
+        rep.step(base, span);
+        // Network drivers last: installing one can cut the internet the others still need.
+        let (network, others): (Vec<_>, Vec<_>) = job.catalog.iter().partition(|c| c.network);
+        for c in others.into_iter().chain(network) {
+            let (r, needs_reboot) = catalog::install(c, rep);
+            reboot |= needs_reboot;
+            rep.report(
+                format!("{}: {}", r.update, r.detail),
+                Some(1.0),
+                if r.ok { Level::Ok } else { Level::Error },
+            );
+            results.push(r);
+        }
     }
 
     rep.step(100.0, 0.0);
@@ -728,5 +999,18 @@ fn install(rep: &mut Reporter, job: Job) -> Msg {
         results,
         reboot_needed: reboot || system::reboot_pending(),
         stopped: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimates_a_download_from_its_speed() {
+        // A quarter in 10 seconds: 30 more to go.
+        assert_eq!(secs_left(10.0, 25.0, 100.0), Some(30.0));
+        assert_eq!(secs_left(1.0, 25.0, 100.0), None); // too early to say
+        assert_eq!(secs_left(10.0, 25.0, 0.0), None); // size unknown
     }
 }

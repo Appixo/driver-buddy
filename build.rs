@@ -1,4 +1,4 @@
-// Embeds the mascot icon, version info and the manifest into DriverBuddy.exe.
+// Embeds the red gem icon, version info and the manifest into DriverBuddy.exe.
 // The app runs as the normal user; only its install helper asks for admin rights, when it's started.
 fn main() {
     println!("cargo:rerun-if-changed=assets/driver-buddy.ico");

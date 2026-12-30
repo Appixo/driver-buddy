@@ -147,6 +147,7 @@ pub fn check(dev: &Device) -> Result<Option<NvidiaUpdate>, String> {
 
 /// Streams the download so progress can be shown; the file only gets its real name once complete.
 fn download(u: &NvidiaUpdate, path: &Path, rep: &Reporter) -> Result<(), String> {
+    system::log_line(&format!("Downloading NVIDIA {}", u.latest));
     let resp = ureq::get(&u.url).call().map_err(|e| e.to_string())?;
     let total: f64 = resp
         .headers()
@@ -159,6 +160,7 @@ fn download(u: &NvidiaUpdate, path: &Path, rep: &Reporter) -> Result<(), String>
     let mut out = fs::File::create(&part).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 1 << 20];
     let (mut done, mut last_pct) = (0f64, -1i64);
+    let started = std::time::Instant::now();
     loop {
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -170,14 +172,15 @@ fn download(u: &NvidiaUpdate, path: &Path, rep: &Reporter) -> Result<(), String>
             let pct = (100.0 * done / total) as i64;
             if pct != last_pct {
                 last_pct = pct;
-                rep.info(
+                rep.downloading(
                     format!(
                         "Downloading NVIDIA {} ({:.0} of {:.0} MB)",
                         u.latest,
                         done / 1048576.0,
                         total / 1048576.0
                     ),
-                    Some((0.6 * done / total) as f32),
+                    (0.6 * done / total) as f32,
+                    super::secs_left(started.elapsed().as_secs_f32(), done, total),
                 );
             }
         }
